@@ -23,6 +23,7 @@ import kotlinx.coroutines.launch
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.FileInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -87,7 +88,7 @@ class DlnaHttpServer(
 
     private fun handleClient(socket: Socket) {
         socket.use { client ->
-            client.soTimeout = 15_000
+            client.soTimeout = 30_000
             val input = BufferedInputStream(client.getInputStream())
             val output = client.getOutputStream()
 
@@ -213,7 +214,6 @@ class DlnaHttpServer(
     ) {
         val uri = Uri.parse(track.contentUriString)
         val afd = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
-        val totalLength = afd?.length?.takeIf { it > 0L } ?: track.sizeBytes
 
         if (afd == null) {
             sendTextResponse(output, 404, "Not Found", "text/plain", "Audio file unavailable")
@@ -221,6 +221,11 @@ class DlnaHttpServer(
         }
 
         afd.use { descriptor ->
+            val statSize = runCatching { descriptor.parcelFileDescriptor.statSize }.getOrDefault(-1L)
+            val totalLength = descriptor.length.takeIf { it > 0L }
+                ?: statSize.takeIf { it > 0L }
+                ?: track.sizeBytes
+
             val parsedRange = if (totalLength > 0L) parseByteRange(rangeHeader, totalLength) else null
             if (rangeHeader != null && totalLength > 0L && parsedRange == null) {
                 val headers = buildString {
@@ -237,6 +242,11 @@ class DlnaHttpServer(
             val endByte = parsedRange?.second ?: (totalLength - 1L).coerceAtLeast(0L)
             val contentLength = if (totalLength > 0L) (endByte - startByte + 1L).coerceAtLeast(0L) else -1L
             val isPartial = parsedRange != null
+            val responseContentType = if (track.fileExtension.equals("m4a", ignoreCase = true)) {
+                "audio/mp4"
+            } else {
+                track.mimeType
+            }
 
             val headerText = buildString {
                 if (isPartial) {
@@ -245,7 +255,7 @@ class DlnaHttpServer(
                 } else {
                     append("HTTP/1.1 200 OK\r\n")
                 }
-                append("Content-Type: ${track.mimeType}\r\n")
+                append("Content-Type: $responseContentType\r\n")
                 if (contentLength >= 0L) {
                     append("Content-Length: $contentLength\r\n")
                 }
@@ -265,7 +275,15 @@ class DlnaHttpServer(
             try {
                 descriptor.createInputStream().use { stream ->
                     if (startByte > 0L) {
-                        skipFully(stream, startByte)
+                        val seekedViaChannel = (stream as? FileInputStream)?.let { fis ->
+                            runCatching {
+                                fis.channel.position(descriptor.startOffset + startByte)
+                                true
+                            }.getOrDefault(false)
+                        } ?: false
+                        if (!seekedViaChannel) {
+                            skipFully(stream, startByte)
+                        }
                     }
                     val buffer = ByteArray(64 * 1024)
                     var remaining = if (contentLength >= 0L) contentLength else Long.MAX_VALUE

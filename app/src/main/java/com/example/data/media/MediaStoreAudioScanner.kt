@@ -119,17 +119,25 @@ class MediaStoreAudioScanner(private val context: Context) {
     }
 
     private fun normalizeAudioMime(rawMime: String?, displayName: String): String {
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        if (ext == "m4a") {
+            return "audio/mp4"
+        }
         if (!rawMime.isNullOrBlank() && rawMime.startsWith("audio/")) {
             return when (rawMime.lowercase()) {
                 "audio/x-wav" -> "audio/wav"
                 "audio/x-flac" -> "audio/flac"
                 "audio/mp3" -> "audio/mpeg"
+                "audio/m4a", "audio/x-m4a", "audio/mp4a-latm" -> "audio/mp4"
                 else -> rawMime.lowercase()
             }
         }
-        val ext = displayName.substringAfterLast('.', "").lowercase()
         val mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-        return mapped ?: "audio/mpeg"
+        return when (mapped?.lowercase()) {
+            "audio/m4a", "audio/x-m4a", "audio/mp4a-latm" -> "audio/mp4"
+            null -> "audio/mpeg"
+            else -> mapped.lowercase()
+        }
     }
 
     private fun resolveExtension(mimeType: String, displayName: String): String {
@@ -137,7 +145,7 @@ class MediaStoreAudioScanner(private val context: Context) {
         if (fromName.isNotBlank() && fromName.length <= 5) return fromName
         return when (mimeType) {
             "audio/mpeg" -> "mp3"
-            "audio/mp4", "audio/m4a" -> "m4a"
+            "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/mp4a-latm" -> "m4a"
             "audio/flac" -> "flac"
             "audio/ogg" -> "ogg"
             "audio/wav" -> "wav"

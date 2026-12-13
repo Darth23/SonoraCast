@@ -128,7 +128,17 @@ class DlnaProtocolTest {
         val res = handler.handle(req)
         assertTrue(res.isSuccess)
         assertTrue(res.xmlBody.contains("http-get:*:audio/mpeg:"))
+        assertTrue(res.xmlBody.contains("http-get:*:audio/mp4:"))
         assertTrue(res.xmlBody.contains("http-get:*:audio/flac:"))
+    }
+
+    @Test
+    fun m4aProtocolInfoNormalizesToStandardAudioMp4WithoutRestrictiveProfile() {
+        val expected = "http-get:*:audio/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        assertEquals(expected, DidlLiteBuilder.buildProtocolInfo("audio/mp4"))
+        assertEquals(expected, DidlLiteBuilder.buildProtocolInfo("audio/m4a"))
+        assertEquals(expected, DidlLiteBuilder.buildProtocolInfo("audio/x-m4a"))
+        assertEquals(expected, DidlLiteBuilder.buildProtocolInfo("audio/mp4a-latm"))
     }
 
     @Test

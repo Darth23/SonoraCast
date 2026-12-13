@@ -91,11 +91,14 @@ object DidlLiteBuilder {
     }
 
     fun buildProtocolInfo(mimeType: String): String {
-        val pn = when (mimeType.lowercase()) {
+        val normalizedMime = when (mimeType.lowercase()) {
+            "audio/m4a", "audio/x-m4a", "audio/mp4a-latm" -> "audio/mp4"
+            else -> mimeType.lowercase()
+        }
+        val pn = when (normalizedMime) {
             "audio/mpeg" -> "DLNA.ORG_PN=MP3;"
-            "audio/mp4", "audio/aac" -> "DLNA.ORG_PN=AAC_ISO;"
             else -> ""
         }
-        return "http-get:*:$mimeType:${pn}DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        return "http-get:*:$normalizedMime:${pn}DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
     }
 }
