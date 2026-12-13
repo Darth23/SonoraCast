@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">SonoraCast</string>
+    <string name="server_status_active">ACTIVO</string>
+    <string name="server_status_inactive">INACTIVO</string>
+    <string name="server_start">Iniciar servidor DLNA</string>
+    <string name="server_stop">Detener servidor</string>
+    <string name="server_name_label">Nombre del servidor</string>
+    <string name="server_name_default">SonoraCast Música</string>
+    <string name="server_port_label">Puerto HTTP</string>
+    <string name="rescan_library">Reescanear música</string>
+    <string name="permission_audio_title">Acceso a tu música local</string>
+    <string name="permission_audio_desc">SonoraCast necesita permiso para leer los archivos de audio de tu dispositivo y servirlos por DLNA.</string>
+    <string name="permission_audio_button">Conceder permiso</string>
+    <string name="notification_channel_name">Servidor DLNA/UPnP</string>
+    <string name="notification_channel_desc">Mantiene activo el servidor de medios DLNA para reproducción en red local</string>
+    <string name="notification_title">SonoraCast activo</string>
+    <string name="notification_stop_action">Detener</string>
+</resources>

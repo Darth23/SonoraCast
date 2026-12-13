@@ -1,0 +1,6 @@
+{
+  "name": "SonoraCast",
+  "description": "Servidor de medios DLNA/UPnP nativo para compartir y reproducir música local en la red Wi-Fi con VLC y clientes compatibles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
