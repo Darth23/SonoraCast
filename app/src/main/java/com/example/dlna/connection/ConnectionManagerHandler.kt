@@ -41,6 +41,19 @@ class ConnectionManagerHandler(
             }
 
             "GetCurrentConnectionInfo" -> {
+                val connectionId = request.arguments["ConnectionID"]?.trim()
+                if (connectionId.isNullOrEmpty()) {
+                    return SoapResult(
+                        false,
+                        SoapParser.buildFault(402, "Missing ConnectionID")
+                    )
+                }
+                if (connectionId != "0") {
+                    return SoapResult(
+                        false,
+                        SoapParser.buildFault(706, "Invalid connection reference: $connectionId")
+                    )
+                }
                 val body = """
                     <RcsID>-1</RcsID>
                     <AVTransportID>-1</AVTransportID>

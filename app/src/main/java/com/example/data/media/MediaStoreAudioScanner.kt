@@ -7,12 +7,18 @@ import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import com.example.data.model.AudioTrack
 import com.example.data.model.MusicLibrary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 class MediaStoreAudioScanner(private val context: Context) {
 
-    suspend fun scanMusicLibrary(): MusicLibrary = withContext(Dispatchers.IO) {
+    suspend fun scanMusicLibrary(): MusicLibrary = scanMusicLibraryOrNull() ?: MusicLibrary(emptyList())
+
+    suspend fun scanMusicLibraryOrNull(): MusicLibrary? = withContext(Dispatchers.IO) {
         val tracks = mutableListOf<AudioTrack>()
         val contentUri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
 
@@ -32,62 +38,66 @@ class MediaStoreAudioScanner(private val context: Context) {
             }
         }.toTypedArray()
 
-        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0 AND ${MediaStore.Audio.Media.DURATION} > 0"
+        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
         val sortOrder = "${MediaStore.Audio.Media.TITLE} ASC"
 
         try {
-            context.contentResolver.query(
+            val cursor = context.contentResolver.query(
                 contentUri,
                 projection,
                 selection,
                 null,
                 sortOrder
-            )?.use { cursor ->
-                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-                val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
-                val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
-                val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-                val albumIdCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
-                val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
-                val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.MIME_TYPE)
-                val trackCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TRACK)
-                val displayNameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+            ) ?: return@withContext null
+
+            cursor.use {
+                val idCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val titleCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                val artistCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                val albumCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                val albumIdCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
+                val durationCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                val sizeCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+                val mimeCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.MIME_TYPE)
+                val trackCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.TRACK)
+                val displayNameCol = it.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
                 val genreCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    cursor.getColumnIndex(MediaStore.Audio.Media.GENRE)
+                    it.getColumnIndex(MediaStore.Audio.Media.GENRE)
                 } else {
                     -1
                 }
 
-                while (cursor.moveToNext()) {
-                    val id = cursor.getLong(idCol)
-                    val displayName = cursor.getString(displayNameCol).orEmpty()
-                    val title = cursor.getString(titleCol)?.takeIf { it.isNotBlank() }
+                while (it.moveToNext()) {
+                    currentCoroutineContext().ensureActive()
+                    val id = it.getLong(idCol)
+                    val displayName = it.getString(displayNameCol).orEmpty()
+                    val title = it.getString(titleCol)?.takeIf { s -> s.isNotBlank() }
                         ?: displayName.substringBeforeLast('.').ifBlank { "Pista $id" }
-                    val rawArtist = cursor.getString(artistCol).orEmpty()
+                    val rawArtist = it.getString(artistCol).orEmpty()
                     val artist = if (rawArtist.isBlank() || rawArtist == "<unknown>") {
                         "Artista desconocido"
                     } else {
                         rawArtist
                     }
-                    val rawAlbum = cursor.getString(albumCol).orEmpty()
+                    val rawAlbum = it.getString(albumCol).orEmpty()
                     val album = if (rawAlbum.isBlank() || rawAlbum == "<unknown>") {
                         "Álbum desconocido"
                     } else {
                         rawAlbum
                     }
-                    val albumId = cursor.getLong(albumIdCol)
-                    val durationMs = cursor.getLong(durationCol).coerceAtLeast(0L)
-                    val sizeBytes = cursor.getLong(sizeCol).coerceAtLeast(0L)
+                    val albumId = it.getLong(albumIdCol)
+                    val durationMs = it.getLong(durationCol).coerceAtLeast(0L)
+                    val sizeBytes = it.getLong(sizeCol).coerceAtLeast(0L)
                     val mimeType = normalizeAudioMime(
-                        cursor.getString(mimeCol),
+                        it.getString(mimeCol),
                         displayName
                     )
                     val ext = resolveExtension(mimeType, displayName)
-                    val rawTrackNum = cursor.getInt(trackCol)
-                    val trackNum = if (rawTrackNum > 1000) rawTrackNum % 1000 else rawTrackNum
+                    val rawTrackNum = it.getInt(trackCol)
+                    val discNumber = if (rawTrackNum >= 1000) rawTrackNum / 1000 else 0
+                    val trackNum = if (rawTrackNum >= 1000) rawTrackNum % 1000 else rawTrackNum
                     val genre = if (genreCol >= 0) {
-                        cursor.getString(genreCol)?.takeIf { it.isNotBlank() } ?: "Música"
+                        it.getString(genreCol)?.takeIf { s -> s.isNotBlank() } ?: "Música"
                     } else {
                         "Música"
                     }
@@ -106,43 +116,68 @@ class MediaStoreAudioScanner(private val context: Context) {
                             mimeType = mimeType,
                             fileExtension = ext,
                             trackNumber = trackNum.coerceAtLeast(0),
-                            contentUriString = itemUri
+                            contentUriString = itemUri,
+                            discNumber = discNumber.coerceAtLeast(0)
                         )
                     )
                 }
             }
-        } catch (_: SecurityException) {
-            return@withContext MusicLibrary(emptyList())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            return@withContext null
         }
 
         MusicLibrary(tracks)
     }
 
     private fun normalizeAudioMime(rawMime: String?, displayName: String): String {
-        val ext = displayName.substringAfterLast('.', "").lowercase()
-        if (ext == "m4a") {
+        val ext = if (displayName.contains('.')) {
+            displayName.substringAfterLast('.').lowercase(Locale.ROOT)
+        } else {
+            ""
+        }
+        if (ext == "m4a" || ext == "m4b" || ext == "m4p") {
             return "audio/mp4"
         }
-        if (!rawMime.isNullOrBlank() && rawMime.startsWith("audio/")) {
-            return when (rawMime.lowercase()) {
-                "audio/x-wav" -> "audio/wav"
-                "audio/x-flac" -> "audio/flac"
-                "audio/mp3" -> "audio/mpeg"
-                "audio/m4a", "audio/x-m4a", "audio/mp4a-latm" -> "audio/mp4"
-                else -> rawMime.lowercase()
+        if (!rawMime.isNullOrBlank()) {
+            val lowerRaw = rawMime.lowercase(Locale.ROOT)
+            if (lowerRaw.startsWith("audio/")) {
+                return when (lowerRaw) {
+                    "audio/x-wav" -> "audio/wav"
+                    "audio/x-flac" -> "audio/flac"
+                    "audio/mp3" -> "audio/mpeg"
+                    "audio/m4a", "audio/x-m4a", "audio/mp4a-latm" -> "audio/mp4"
+                    else -> lowerRaw
+                }
+            }
+            when (lowerRaw) {
+                "application/ogg" -> return "audio/ogg"
+                "video/mp4" -> return "audio/mp4"
             }
         }
-        val mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-        return when (mapped?.lowercase()) {
-            "audio/m4a", "audio/x-m4a", "audio/mp4a-latm" -> "audio/mp4"
-            null -> "audio/mpeg"
-            else -> mapped.lowercase()
+        val mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.lowercase(Locale.ROOT)
+        return when {
+            mapped == "audio/m4a" || mapped == "audio/x-m4a" || mapped == "audio/mp4a-latm" || mapped == "video/mp4" -> "audio/mp4"
+            mapped == "application/ogg" -> "audio/ogg"
+            mapped != null && mapped.startsWith("audio/") -> mapped
+            else -> when (ext) {
+                "mp3" -> "audio/mpeg"
+                "flac" -> "audio/flac"
+                "ogg", "opus" -> "audio/ogg"
+                "wav" -> "audio/wav"
+                "aac" -> "audio/aac"
+                "mp4" -> "audio/mp4"
+                else -> "audio/mpeg"
+            }
         }
     }
 
     private fun resolveExtension(mimeType: String, displayName: String): String {
-        val fromName = displayName.substringAfterLast('.', "").lowercase()
-        if (fromName.isNotBlank() && fromName.length <= 5) return fromName
+        if (displayName.contains('.')) {
+            val fromName = displayName.substringAfterLast('.').lowercase(Locale.ROOT)
+            if (fromName.isNotBlank() && fromName.length <= 5) return fromName
+        }
         return when (mimeType) {
             "audio/mpeg" -> "mp3"
             "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/mp4a-latm" -> "m4a"

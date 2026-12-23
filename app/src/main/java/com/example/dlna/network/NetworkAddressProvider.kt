@@ -18,17 +18,25 @@ object NetworkAddressProvider {
         val candidates = mutableListOf<Pair<Int, LocalNetworkInfo>>()
 
         for (iface in interfaces) {
-            val isUp = runCatching { iface.isUp && !iface.isLoopback }.getOrDefault(false)
-            if (!isUp) continue
+            val isUsable = runCatching {
+                iface.isUp && !iface.isLoopback && !iface.isVirtual
+            }.getOrDefault(false)
+            if (!isUsable) continue
 
-            for (addr in iface.inetAddresses.toList()) {
+            val supportsMulticast = runCatching { iface.supportsMulticast() }.getOrDefault(false)
+            val isPointToPoint = runCatching { iface.isPointToPoint }.getOrDefault(false)
+            val addresses = runCatching { iface.inetAddresses?.toList().orEmpty() }
+                .getOrDefault(emptyList())
+
+            for (addr in addresses) {
                 if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                     val host = addr.hostAddress ?: continue
                     val priority = when {
+                        isPointToPoint -> 6
+                        !supportsMulticast -> 5
                         iface.name.startsWith("wlan", ignoreCase = true) -> 0
                         iface.name.startsWith("eth", ignoreCase = true) -> 1
                         iface.name.startsWith("ap", ignoreCase = true) -> 2
-                        iface.isPointToPoint -> 5
                         else -> 3
                     }
                     candidates.add(priority to LocalNetworkInfo(host, iface))

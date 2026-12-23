@@ -26,7 +26,7 @@ class ContentDirectoryHandler(
                 SoapParser.wrapResponse(
                     UpnpDescriptors.SERVICE_TYPE_CONTENT_DIRECTORY,
                     "GetSearchCapabilities",
-                    "<SearchCaps>dc:title,upnp:artist,upnp:album</SearchCaps>"
+                    "<SearchCaps>dc:title,upnp:artist,upnp:album,upnp:genre</SearchCaps>"
                 )
             )
             "GetSortCapabilities" -> SoapResult(
@@ -57,6 +57,9 @@ class ContentDirectoryHandler(
         val browseFlag = args["BrowseFlag"] ?: "BrowseDirectChildren"
         val startingIndex = args["StartingIndex"]?.toIntOrNull() ?: 0
         val requestedCount = args["RequestedCount"]?.toIntOrNull() ?: 0
+        if (startingIndex < 0 || requestedCount < 0) {
+            return SoapResult(false, SoapParser.buildFault(402, "Invalid StartingIndex or RequestedCount"))
+        }
 
         val library = libraryProvider()
         val page = when (browseFlag) {
@@ -66,8 +69,8 @@ class ContentDirectoryHandler(
                 com.example.data.model.BrowsePage(listOf(node), 1)
             }
             "BrowseDirectChildren" -> {
-                if (library.getNode(objectId) == null) {
-                    return SoapResult(false, SoapParser.buildFault(701, "No such object: $objectId"))
+                if (!library.hasContainer(objectId)) {
+                    return SoapResult(false, SoapParser.buildFault(701, "No such container: $objectId"))
                 }
                 library.getChildren(objectId, startingIndex, requestedCount)
             }
@@ -105,14 +108,25 @@ class ContentDirectoryHandler(
         val searchCriteria = args["SearchCriteria"] ?: "*"
         val startingIndex = args["StartingIndex"]?.toIntOrNull() ?: 0
         val requestedCount = args["RequestedCount"]?.toIntOrNull() ?: 0
+        if (startingIndex < 0 || requestedCount < 0) {
+            return SoapResult(false, SoapParser.buildFault(402, "Invalid StartingIndex or RequestedCount"))
+        }
 
         val library = libraryProvider()
+        if (!library.hasContainer(containerId)) {
+            return SoapResult(false, SoapParser.buildFault(710, "No such container: $containerId"))
+        }
         val page = library.search(containerId, searchCriteria, startingIndex, requestedCount)
         val didl = DidlLiteBuilder.buildDidlLite(page.nodes, baseUrl)
         val escapedDidl = XmlEscaper.escape(didl)
         val updateId = systemUpdateIdProvider()
 
-        onLog("Search", "id='$containerId' query='$searchCriteria' (${page.nodes.size}/${page.totalMatches})")
+        val logQuery = if (searchCriteria.length > 120) {
+            searchCriteria.take(120) + "…"
+        } else {
+            searchCriteria
+        }
+        onLog("Search", "id='$containerId' query='$logQuery' (${page.nodes.size}/${page.totalMatches})")
 
         val responseBody = """
             <Result>$escapedDidl</Result>

@@ -19,6 +19,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
 class SsdpServer(
@@ -28,15 +29,29 @@ class SsdpServer(
     private val networkInterface: NetworkInterface?,
     private val onLog: (protocol: String, message: String) -> Unit
 ) {
+    @Volatile
     private var scope: CoroutineScope? = null
+
+    @Volatile
     private var socket: MulticastSocket? = null
+
+    @Volatile
     private var listenJob: Job? = null
+
+    @Volatile
     private var notifyJob: Job? = null
 
-    private val multicastIp = InetAddress.getByName(SSDP_MULTICAST_ADDRESS)
-    private val multicastGroup = InetSocketAddress(multicastIp, SSDP_PORT)
+    private var multicastIp: InetAddress? = null
+    private var multicastGroup: InetSocketAddress? = null
+
     private val locationUrl = "http://$localIp:$httpPort/description.xml"
-    private val serverHeader = "Android/${Build.VERSION.RELEASE} UPnP/1.0 SonoraCast/1.0"
+    private val osRelease: String = Build.VERSION.RELEASE ?: "13"
+    private val serverHeader = "Android/$osRelease UPnP/1.0 SonoraCast/1.0"
+    private val bootId: Int = (System.currentTimeMillis() / 1000L).and(0x7FFFFFFF).toInt().coerceAtLeast(1)
+    private val configId = AtomicInteger(1)
+    private val searchThrottleLock = Any()
+    private val lastSearchByClient = HashMap<String, Long>()
+    private val searchBurstByIp = HashMap<String, ArrayDeque<Long>>()
 
     private val advertisedTypes: List<Pair<String, String>> = listOf(
         "upnp:rootdevice" to "uuid:$deviceUuid::upnp:rootdevice",
@@ -48,37 +63,47 @@ class SsdpServer(
 
     fun start() {
         stop()
-        val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        scope = serverScope
+        val mIp = InetAddress.getByName(SSDP_MULTICAST_ADDRESS)
+        val mGroup = InetSocketAddress(mIp, SSDP_PORT)
 
-        val multicastSocket = MulticastSocket(SSDP_PORT).apply {
-            reuseAddress = true
-            timeToLive = 4
+        val multicastSocket = MulticastSocket(null)
+        try {
+            multicastSocket.reuseAddress = true
+            multicastSocket.timeToLive = 4
+            multicastSocket.bind(InetSocketAddress(SSDP_PORT))
             if (networkInterface != null) {
-                runCatching { this.networkInterface = networkInterface }
-                runCatching { joinGroup(multicastGroup, networkInterface) }
-                    .onFailure { @Suppress("DEPRECATION") joinGroup(multicastIp) }
+                runCatching { multicastSocket.networkInterface = networkInterface }
+                runCatching { multicastSocket.joinGroup(mGroup, networkInterface) }
+                    .onFailure { @Suppress("DEPRECATION") multicastSocket.joinGroup(mIp) }
             } else {
                 @Suppress("DEPRECATION")
-                joinGroup(multicastIp)
+                multicastSocket.joinGroup(mIp)
             }
+        } catch (e: Exception) {
+            runCatching { multicastSocket.close() }
+            throw e
         }
+
+        val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        multicastIp = mIp
+        multicastGroup = mGroup
         socket = multicastSocket
+        scope = serverScope
 
         onLog("SSDP", "Escuchando multicast $SSDP_MULTICAST_ADDRESS:$SSDP_PORT ($localIp)")
 
         listenJob = serverScope.launch {
             val buffer = ByteArray(4096)
-            while (isActive) {
+            while (isActive && !multicastSocket.isClosed) {
                 try {
                     val packet = DatagramPacket(buffer, buffer.size)
                     multicastSocket.receive(packet)
                     val raw = String(packet.data, 0, packet.length, Charsets.UTF_8)
-                    if (raw.startsWith("M-SEARCH", ignoreCase = true)) {
+                    if (isMSearchRequest(raw)) {
                         handleMSearch(raw, packet.address, packet.port)
                     }
                 } catch (_: Exception) {
-                    if (!isActive) break
+                    if (!isActive || multicastSocket.isClosed) break
                 }
             }
         }
@@ -89,7 +114,7 @@ class SsdpServer(
             delay(1500L)
             sendAliveBurst()
             while (isActive) {
-                delay(60_000L)
+                delay(ALIVE_INTERVAL_MS)
                 sendAliveBurst()
             }
         }
@@ -98,32 +123,50 @@ class SsdpServer(
     fun stop() {
         val currentSocket = socket
         val currentScope = scope
+        val mIp = multicastIp
+        val mGroup = multicastGroup
         listenJob?.cancel()
         notifyJob?.cancel()
         listenJob = null
         notifyJob = null
+        socket = null
+        scope = null
+        lastSearchByClient.clear()
+        searchBurstByIp.clear()
 
         if (currentSocket != null && !currentSocket.isClosed) {
-            runCatching { sendByeByeBurst(currentSocket) }
-            runCatching {
-                if (networkInterface != null) {
-                    currentSocket.leaveGroup(multicastGroup, networkInterface)
-                } else {
-                    @Suppress("DEPRECATION")
-                    currentSocket.leaveGroup(multicastIp)
+            if (mIp != null) {
+                runCatching { sendByeByeBurst(currentSocket, mIp) }
+                runCatching {
+                    if (networkInterface != null && mGroup != null) {
+                        currentSocket.leaveGroup(mGroup, networkInterface)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        currentSocket.leaveGroup(mIp)
+                    }
                 }
             }
             runCatching { currentSocket.close() }
         }
-        socket = null
         currentScope?.cancel()
-        scope = null
+    }
+
+    fun reannounce(incrementConfigId: Boolean = false) {
+        if (incrementConfigId) {
+            configId.updateAndGet { current -> if (current >= 0x7FFFFFFF) 1 else current + 1 }
+        }
+        val currentScope = scope ?: return
+        currentScope.launch {
+            sendAliveBurst()
+        }
     }
 
     private fun handleMSearch(request: String, clientAddr: InetAddress, clientPort: Int) {
         val headers = parseHeaders(request)
+        val man = headers["man"]?.trim()?.trim('"')
+        if (!man.equals("ssdp:discover", ignoreCase = true)) return
         val st = headers["st"] ?: return
-        val mx = headers["mx"]?.toIntOrNull()?.coerceIn(1, 3) ?: 1
+        val mx = headers["mx"]?.toIntOrNull()?.coerceIn(0, 3) ?: 1
 
         val matchingTargets = when {
             st.equals("ssdp:all", ignoreCase = true) -> advertisedTypes
@@ -132,12 +175,21 @@ class SsdpServer(
 
         if (matchingTargets.isEmpty()) return
 
-        onLog("SSDP", "M-SEARCH (${clientAddr.hostAddress}:$clientPort) ST=$st")
+        val clientIp = clientAddr.hostAddress.orEmpty()
+        val now = System.currentTimeMillis()
+        if (!allowMSearch(clientIp, st, now)) {
+            return
+        }
+
+        onLog("SSDP", "M-SEARCH ($clientIp:$clientPort) ST=$st")
 
         scope?.launch {
-            val jitter = Random.nextLong(50L, (mx * 300L).coerceAtLeast(100L))
-            delay(jitter)
+            if (mx > 0) {
+                val maxDelayMs = (mx * 300L).coerceAtLeast(100L)
+                delay(Random.nextLong(50L, maxDelayMs))
+            }
             val activeSocket = socket ?: return@launch
+            if (activeSocket.isClosed) return@launch
             for ((searchTarget, usn) in matchingTargets) {
                 val response = buildSearchResponse(searchTarget, usn)
                 val data = response.toByteArray(Charsets.UTF_8)
@@ -149,20 +201,22 @@ class SsdpServer(
 
     private fun sendAliveBurst() {
         val activeSocket = socket ?: return
+        val mIp = multicastIp ?: return
+        if (activeSocket.isClosed) return
         for ((nt, usn) in advertisedTypes) {
             val msg = buildNotifyMessage(nt = nt, usn = usn, nts = "ssdp:alive", includeLocation = true)
             val data = msg.toByteArray(Charsets.UTF_8)
-            val packet = DatagramPacket(data, data.size, multicastIp, SSDP_PORT)
+            val packet = DatagramPacket(data, data.size, mIp, SSDP_PORT)
             runCatching { activeSocket.send(packet) }
         }
         onLog("SSDP", "NOTIFY ssdp:alive → $locationUrl")
     }
 
-    private fun sendByeByeBurst(activeSocket: MulticastSocket) {
+    private fun sendByeByeBurst(activeSocket: MulticastSocket, mIp: InetAddress) {
         for ((nt, usn) in advertisedTypes) {
             val msg = buildNotifyMessage(nt = nt, usn = usn, nts = "ssdp:byebye", includeLocation = false)
             val data = msg.toByteArray(Charsets.UTF_8)
-            val packet = DatagramPacket(data, data.size, multicastIp, SSDP_PORT)
+            val packet = DatagramPacket(data, data.size, mIp, SSDP_PORT)
             runCatching { activeSocket.send(packet) }
         }
         onLog("SSDP", "NOTIFY ssdp:byebye enviado")
@@ -178,8 +232,8 @@ class SsdpServer(
             append("SERVER: $serverHeader\r\n")
             append("ST: $st\r\n")
             append("USN: $usn\r\n")
-            append("BOOTID.UPNP.ORG: 1\r\n")
-            append("CONFIGID.UPNP.ORG: 1\r\n")
+            append("BOOTID.UPNP.ORG: $bootId\r\n")
+            append("CONFIGID.UPNP.ORG: ${configId.get()}\r\n")
             append("\r\n")
         }
     }
@@ -201,8 +255,8 @@ class SsdpServer(
             append("NT: $nt\r\n")
             append("NTS: $nts\r\n")
             append("USN: $usn\r\n")
-            append("BOOTID.UPNP.ORG: 1\r\n")
-            append("CONFIGID.UPNP.ORG: 1\r\n")
+            append("BOOTID.UPNP.ORG: $bootId\r\n")
+            append("CONFIGID.UPNP.ORG: ${configId.get()}\r\n")
             append("\r\n")
         }
     }
@@ -214,7 +268,7 @@ class SsdpServer(
             val line = lines[i]
             val idx = line.indexOf(':')
             if (idx > 0) {
-                val key = line.substring(0, idx).trim().lowercase()
+                val key = line.substring(0, idx).trim().lowercase(Locale.ROOT)
                 val value = line.substring(idx + 1).trim()
                 map[key] = value
             }
@@ -222,9 +276,54 @@ class SsdpServer(
         return map
     }
 
+    private fun allowMSearch(clientIp: String, st: String, now: Long): Boolean = synchronized(searchThrottleLock) {
+        // Per (IP, ST) debounce
+        val clientKey = "$clientIp|$st"
+        val prev = lastSearchByClient[clientKey]
+        if (prev != null && now - prev < MSEARCH_MIN_INTERVAL_MS) {
+            return@synchronized false
+        }
+
+        if (searchBurstByIp.size >= MAX_TRACKED_IPS && !searchBurstByIp.containsKey(clientIp)) {
+            val cutoff = now - MSEARCH_BURST_WINDOW_MS
+            searchBurstByIp.entries.removeAll { (_, q) -> q.isEmpty() || q.last() < cutoff }
+            if (searchBurstByIp.size >= MAX_TRACKED_IPS) {
+                return@synchronized false
+            }
+        }
+
+        // Per-IP sliding-window burst cap prevents bypassing throttle by rotating ST
+        val window = searchBurstByIp.getOrPut(clientIp) { ArrayDeque() }
+        val burstCutoff = now - MSEARCH_BURST_WINDOW_MS
+        while (window.isNotEmpty() && window.first() < burstCutoff) {
+            window.removeFirst()
+        }
+        if (window.size >= MSEARCH_MAX_PER_WINDOW) {
+            return@synchronized false
+        }
+        window.addLast(now)
+
+        if (lastSearchByClient.size >= MAX_TRACKED_CLIENT_KEYS && !lastSearchByClient.containsKey(clientKey)) {
+            val staleCutoff = now - 10_000L
+            lastSearchByClient.entries.removeAll { it.value < staleCutoff }
+            if (lastSearchByClient.size >= MAX_TRACKED_CLIENT_KEYS) {
+                return@synchronized false
+            }
+        }
+        lastSearchByClient[clientKey] = now
+
+        if (lastSearchByClient.size > 128) {
+            val staleCutoff = now - 10_000L
+            lastSearchByClient.entries.removeAll { it.value < staleCutoff }
+        }
+        if (searchBurstByIp.size > 128) {
+            searchBurstByIp.entries.removeAll { (_, q) -> q.isEmpty() || q.last() < burstCutoff }
+        }
+        true
+    }
+
     private fun rfc1123Date(): String {
-        val fmt = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US)
-        fmt.timeZone = TimeZone.getTimeZone("GMT")
+        val fmt = checkNotNull(RFC1123_FORMAT.get()) { "RFC1123 formatter unavailable" }
         return fmt.format(Date())
     }
 
@@ -232,5 +331,23 @@ class SsdpServer(
         const val SSDP_MULTICAST_ADDRESS = "239.255.255.250"
         const val SSDP_PORT = 1900
         const val CACHE_MAX_AGE_SECONDS = 1800
+        private const val ALIVE_INTERVAL_MS = 300_000L
+        private const val MSEARCH_MIN_INTERVAL_MS = 350L
+        private const val MSEARCH_BURST_WINDOW_MS = 1_000L
+        private const val MSEARCH_MAX_PER_WINDOW = 6
+        private const val MAX_TRACKED_IPS = 256
+        private const val MAX_TRACKED_CLIENT_KEYS = 512
+
+        internal fun isMSearchRequest(raw: String): Boolean {
+            return raw.trimStart().startsWith("M-SEARCH ", ignoreCase = true)
+        }
+
+        private val RFC1123_FORMAT = object : ThreadLocal<SimpleDateFormat>() {
+            override fun initialValue(): SimpleDateFormat {
+                return SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("GMT")
+                }
+            }
+        }
     }
 }

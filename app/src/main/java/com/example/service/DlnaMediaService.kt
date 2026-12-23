@@ -18,15 +18,28 @@ import com.example.R
 import com.example.data.model.ServerStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 class DlnaMediaService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var lifecycleJob: Job? = null
+    private var notificationObserverJob: Job? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+
+    @Volatile
+    private var activeGeneration: Long? = null
+
+    @Volatile
+    private var isStoppingExplicitly = false
 
     override fun onCreate() {
         super.onCreate()
@@ -39,24 +52,21 @@ class DlnaMediaService : Service() {
             return START_NOT_STICKY
         }
 
+        isStoppingExplicitly = false
         val coordinator = DlnaServerCoordinator.getInstance(applicationContext)
-        val initialText = "Iniciando servidor DLNA…"
-        startForegroundCompat(buildNotification(initialText))
-
+        startForegroundCompat(buildNotification("Iniciando servidor DLNA…"))
         acquireNetworkLocks()
 
-        serviceScope.launch {
-            coordinator.startServer()
+        lifecycleJob?.cancel()
+        lifecycleJob = serviceScope.launch {
+            coordinator.startServer { assignedGen ->
+                if (!isStoppingExplicitly) {
+                    activeGeneration = assignedGen
+                }
+            }
             val status = coordinator.serverStatus.value
             if (status == ServerStatus.ACTIVE) {
-                val ip = coordinator.localIp.value
-                val port = coordinator.httpPort.value
-                val count = coordinator.musicLibrary.value.tracks.size
-                val manager = getSystemService(NotificationManager::class.java)
-                manager?.notify(
-                    NOTIFICATION_ID,
-                    buildNotification("http://$ip:$port • $count canciones")
-                )
+                observeAndRefreshNotification(coordinator)
             } else {
                 releaseNetworkLocks()
                 stopForegroundCompat()
@@ -67,9 +77,49 @@ class DlnaMediaService : Service() {
         return START_STICKY
     }
 
+    private fun observeAndRefreshNotification(coordinator: DlnaServerCoordinator) {
+        notificationObserverJob?.cancel()
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        notificationObserverJob = serviceScope.launch {
+            var lastPosted: Pair<String, String>? = null
+            combine(
+                coordinator.serverName,
+                coordinator.localIp,
+                coordinator.activeHttpPort,
+                coordinator.musicLibrary,
+                coordinator.activeStreams
+            ) { name, ip, port, library, streams ->
+                if (streams > 0) acquireWifiLock() else releaseWifiLock()
+                val title = name.ifBlank { getString(R.string.notification_title) }
+                val base = "http://$ip:$port • ${library.tracks.size} canciones"
+                val text = when (streams) {
+                    0 -> base
+                    1 -> "$base • 1 stream"
+                    else -> "$base • $streams streams"
+                }
+                title to text
+            }
+                .distinctUntilChanged()
+                .conflate()
+                .collect { payload ->
+                    if (lastPosted != null) {
+                        delay(NOTIFICATION_THROTTLE_MS)
+                    }
+                    if (coordinator.serverStatus.value == ServerStatus.ACTIVE && payload != lastPosted) {
+                        lastPosted = payload
+                        manager.notify(NOTIFICATION_ID, buildNotification(payload.second, payload.first))
+                    }
+                }
+        }
+    }
+
     private fun stopServerAndService() {
+        isStoppingExplicitly = true
+        activeGeneration = null
+        lifecycleJob?.cancel()
+        notificationObserverJob?.cancel()
         val coordinator = DlnaServerCoordinator.getInstance(applicationContext)
-        serviceScope.launch {
+        lifecycleJob = serviceScope.launch {
             coordinator.stopServer()
             releaseNetworkLocks()
             stopForegroundCompat()
@@ -78,7 +128,19 @@ class DlnaMediaService : Service() {
     }
 
     override fun onDestroy() {
+        val genToStop = activeGeneration
+        val skipStop = isStoppingExplicitly || genToStop == null
+        activeGeneration = null
+        notificationObserverJob?.cancel()
+        lifecycleJob?.cancel()
         releaseNetworkLocks()
+        // Guarantee sockets are released if Android kills the service directly, without racing a new restart
+        if (!skipStop) {
+            val coordinator = DlnaServerCoordinator.getInstance(applicationContext)
+            CoroutineScope(Dispatchers.IO).launch {
+                coordinator.stopServer(expectedGeneration = genToStop)
+            }
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -98,7 +160,11 @@ class DlnaMediaService : Service() {
                 multicastLock?.acquire()
             }
         }
+    }
 
+    private fun acquireWifiLock() {
+        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return
         if (wifiLock == null) {
             @Suppress("DEPRECATION")
             val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -117,13 +183,17 @@ class DlnaMediaService : Service() {
         }
     }
 
+    private fun releaseWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+    }
+
     private fun releaseNetworkLocks() {
         runCatching {
             if (multicastLock?.isHeld == true) multicastLock?.release()
         }
-        runCatching {
-            if (wifiLock?.isHeld == true) wifiLock?.release()
-        }
+        releaseWifiLock()
     }
 
     private fun startForegroundCompat(notification: Notification) {
@@ -157,7 +227,10 @@ class DlnaMediaService : Service() {
         }
     }
 
-    private fun buildNotification(contentText: String): Notification {
+    private fun buildNotification(
+        contentText: String,
+        titleText: String = getString(R.string.notification_title)
+    ): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -179,9 +252,9 @@ class DlnaMediaService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.notification_title))
+            .setContentTitle(titleText)
             .setContentText(contentText)
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setSmallIcon(R.drawable.ic_notification_dlna)
             .setOngoing(true)
             .setContentIntent(openPendingIntent)
             .addAction(
@@ -195,8 +268,9 @@ class DlnaMediaService : Service() {
     companion object {
         private const val CHANNEL_ID = "sonoracast_dlna_channel"
         private const val NOTIFICATION_ID = 1042
-        const val ACTION_START = "com.example.action.START_DLNA"
-        const val ACTION_STOP = "com.example.action.STOP_DLNA"
+        private const val NOTIFICATION_THROTTLE_MS = 400L
+        const val ACTION_START = "com.aistudio.sonoracast.dlna.action.START_DLNA"
+        const val ACTION_STOP = "com.aistudio.sonoracast.dlna.action.STOP_DLNA"
 
         fun start(context: Context) {
             val intent = Intent(context, DlnaMediaService::class.java).apply {
@@ -209,7 +283,8 @@ class DlnaMediaService : Service() {
             val intent = Intent(context, DlnaMediaService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
+                .onFailure { runCatching { context.stopService(intent) } }
         }
     }
 }

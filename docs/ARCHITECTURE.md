@@ -63,7 +63,7 @@ SonoraCast implementa un stack **UPnP AV MediaServer:1 / DLNA 1.50** completamen
 
 ## 3. Modelo de biblioteca virtual (`MusicLibrary`)
 
-`MediaStoreAudioScanner` consulta `MediaStore.Audio.Media.EXTERNAL_CONTENT_URI` filtrando `IS_MUSIC != 0 AND DURATION > 0` y construye un árbol inmutable indexado en memoria para respuestas O(1):
+`MediaStoreAudioScanner` consulta `MediaStore.Audio.Media.EXTERNAL_CONTENT_URI` filtrando `IS_MUSIC != 0` y construye un árbol inmutable indexado en memoria para respuestas O(1):
 
 ```text
 0 (Biblioteca Musical)

@@ -35,9 +35,8 @@ class ServerPreferencesRepository(private val context: Context) {
 
     val configFlow: Flow<ServerConfig> = context.serverPrefsDataStore.data.map { prefs ->
         ServerConfig(
-            serverName = prefs[keyServerName]?.takeIf { it.isNotBlank() }
-                ?: ServerConfig.DEFAULT_SERVER_NAME,
-            httpPort = prefs[keyHttpPort] ?: ServerConfig.DEFAULT_HTTP_PORT,
+            serverName = sanitizeServerName(prefs[keyServerName].orEmpty()),
+            httpPort = (prefs[keyHttpPort] ?: ServerConfig.DEFAULT_HTTP_PORT).coerceIn(1024, 65535),
             deviceUuid = prefs[keyDeviceUuid].orEmpty()
         )
     }
@@ -45,9 +44,11 @@ class ServerPreferencesRepository(private val context: Context) {
     suspend fun ensureAndGetConfig(): ServerConfig {
         val current = configFlow.first()
         if (current.deviceUuid.isNotBlank()) return current
-        val newUuid = UUID.randomUUID().toString()
-        context.serverPrefsDataStore.edit { prefs ->
-            prefs[keyDeviceUuid] = newUuid
+        val candidateUuid = UUID.randomUUID().toString()
+        val updated = context.serverPrefsDataStore.edit { prefs ->
+            if (prefs[keyDeviceUuid].isNullOrBlank()) {
+                prefs[keyDeviceUuid] = candidateUuid
+            }
             if (prefs[keyServerName].isNullOrBlank()) {
                 prefs[keyServerName] = ServerConfig.DEFAULT_SERVER_NAME
             }
@@ -55,13 +56,17 @@ class ServerPreferencesRepository(private val context: Context) {
                 prefs[keyHttpPort] = ServerConfig.DEFAULT_HTTP_PORT
             }
         }
-        return current.copy(deviceUuid = newUuid)
+        return ServerConfig(
+            serverName = sanitizeServerName(updated[keyServerName].orEmpty()),
+            httpPort = (updated[keyHttpPort] ?: ServerConfig.DEFAULT_HTTP_PORT).coerceIn(1024, 65535),
+            deviceUuid = updated[keyDeviceUuid].orEmpty()
+        )
     }
 
     suspend fun updateServerName(name: String) {
-        val trimmed = name.trim().ifBlank { ServerConfig.DEFAULT_SERVER_NAME }
+        val sanitized = sanitizeServerName(name)
         context.serverPrefsDataStore.edit { prefs ->
-            prefs[keyServerName] = trimmed
+            prefs[keyServerName] = sanitized
         }
     }
 
@@ -69,6 +74,21 @@ class ServerPreferencesRepository(private val context: Context) {
         val safePort = port.coerceIn(1024, 65535)
         context.serverPrefsDataStore.edit { prefs ->
             prefs[keyHttpPort] = safePort
+        }
+    }
+
+    companion object {
+        const val MAX_SERVER_NAME_LENGTH = 64
+
+        fun sanitizeServerName(raw: String): String {
+            val cleaned = buildString(raw.length.coerceAtMost(MAX_SERVER_NAME_LENGTH)) {
+                for (ch in raw) {
+                    if (ch >= ' ' && ch != '\u007F') {
+                        append(ch)
+                    }
+                }
+            }.trim().take(MAX_SERVER_NAME_LENGTH)
+            return cleaned.ifBlank { ServerConfig.DEFAULT_SERVER_NAME }
         }
     }
 }

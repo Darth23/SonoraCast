@@ -6,7 +6,7 @@ Este documento detalla los mensajes de red, endpoints HTTP y estructuras XML imp
 
 ## 1. Descubrimiento SSDP (UDP `239.255.255.250:1900`)
 
-Al arrancar, `SsdpServer` envía ráfagas `NOTIFY * HTTP/1.1` (`NTS: ssdp:alive`) y repite el anuncio cada 60 segundos para los cinco tipos de notificación requeridos:
+Al arrancar, `SsdpServer` envía ráfagas `NOTIFY * HTTP/1.1` (`NTS: ssdp:alive`) y repite el anuncio cada 5 minutos para los cinco tipos de notificación requeridos:
 
 1. `upnp:rootdevice`
 2. `uuid:<device-uuid>`
@@ -35,7 +35,7 @@ CONFIGID.UPNP.ORG: 1
 
 ## 2. Endpoints HTTP (`DlnaHttpServer`)
 
-Puerto por defecto: **`8200`** (configurable en preferencias).
+Puerto por defecto: **`8200`** (persistido en DataStore; actualmente de solo lectura en la UI).
 
 | Método | Ruta | Descripción |
 | :--- | :--- | :--- |
@@ -45,7 +45,7 @@ Puerto por defecto: **`8200`** (configurable en preferencias).
 | `POST` | `/control/ContentDirectory` | Endpoint SOAP para `Browse`, `Search` y capacidades |
 | `POST` | `/control/ConnectionManager` | Endpoint SOAP para `GetProtocolInfo` y estado de conexión |
 | `GET` / `HEAD` | `/media/{id}.{ext}` | Streaming de audio con soporte `Range` (`200 OK` / `206 Partial Content`) |
-| `GET` / `HEAD` | `/art/{albumId}` | Carátula del álbum en formato `image/jpeg` |
+| `GET` / `HEAD` | `/art/{albumId}` | Carátula del álbum (`image/jpeg` en Android 10+; JPEG/PNG/WebP en versiones anteriores) |
 
 ---
 

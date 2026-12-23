@@ -3,7 +3,6 @@ package com.example.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.model.AudioTrack
 import com.example.data.model.DlnaLogEntry
 import com.example.data.model.MediaNode
 import com.example.data.model.MusicLibrary
@@ -36,7 +35,6 @@ data class SonoraCastUiState(
     val activeStreams: Int = 0,
     val isScanning: Boolean = false,
     val errorMessage: String? = null,
-    val logs: List<DlnaLogEntry> = emptyList(),
     val currentBrowseContainerId: String = MusicLibrary.ID_ROOT,
     val currentBrowseTitle: String = "Biblioteca UPnP",
     val browseNodes: List<MediaNode> = emptyList(),
@@ -50,55 +48,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         listOf(MusicLibrary.ID_ROOT to "Biblioteca UPnP")
     )
 
-    val uiState: StateFlow<SonoraCastUiState> = combine(
+    // Exposed separately so frequent SSDP/SOAP/HTTP log entries do not recompute/recompose the whole screen
+    val logs: StateFlow<List<DlnaLogEntry>> = coordinator.logs
+
+    init {
+        viewModelScope.launch {
+            coordinator.musicLibrary.collect { library ->
+                val current = browseStackFlow.value
+                val pruned = current.dropLastWhile { (id, _) ->
+                    id != MusicLibrary.ID_ROOT && !library.hasContainer(id)
+                }.ifEmpty { listOf(MusicLibrary.ID_ROOT to "Biblioteca UPnP") }
+                if (pruned != current) {
+                    browseStackFlow.value = pruned
+                }
+            }
+        }
+    }
+
+    private data class ServerInfoSnapshot(
+        val status: ServerStatus,
+        val ip: String,
+        val port: Int,
+        val name: String,
+        val uuid: String
+    )
+
+    private data class LibraryRuntimeSnapshot(
+        val library: MusicLibrary,
+        val scanning: Boolean,
+        val streams: Int,
+        val error: String?,
+        val stack: List<Pair<String, String>>
+    )
+
+    private val serverInfoFlow = combine(
         coordinator.serverStatus,
         coordinator.localIp,
         coordinator.httpPort,
         coordinator.serverName,
-        coordinator.deviceUuid,
+        coordinator.deviceUuid
+    ) { status, ip, port, name, uuid ->
+        ServerInfoSnapshot(status, ip, port, name, uuid)
+    }
+
+    private val libraryRuntimeFlow = combine(
         coordinator.musicLibrary,
         coordinator.isScanning,
         coordinator.activeStreams,
         coordinator.errorMessage,
-        coordinator.logs,
         browseStackFlow
-    ) { values ->
-        @Suppress("UNCHECKED_CAST")
-        val status = values[0] as ServerStatus
-        val ip = values[1] as String
-        val port = values[2] as Int
-        val name = values[3] as String
-        val uuid = values[4] as String
-        val library = values[5] as MusicLibrary
-        val scanning = values[6] as Boolean
-        val streams = values[7] as Int
-        val error = values[8] as String?
-        @Suppress("UNCHECKED_CAST")
-        val logs = values[9] as List<DlnaLogEntry>
-        @Suppress("UNCHECKED_CAST")
-        val stack = values[10] as List<Pair<String, String>>
+    ) { library, scanning, streams, error, stack ->
+        LibraryRuntimeSnapshot(library, scanning, streams, error, stack)
+    }
 
-        val currentEntry = stack.lastOrNull() ?: (MusicLibrary.ID_ROOT to "Biblioteca UPnP")
-        val page = library.getChildren(currentEntry.first, 0, 250)
+    val uiState: StateFlow<SonoraCastUiState> = combine(
+        serverInfoFlow,
+        libraryRuntimeFlow
+    ) { server, runtime ->
+        val validStack = runtime.stack.dropLastWhile { (id, _) ->
+            id != MusicLibrary.ID_ROOT && !runtime.library.hasContainer(id)
+        }.ifEmpty { listOf(MusicLibrary.ID_ROOT to "Biblioteca UPnP") }
+        val currentEntry = validStack.last()
+        val page = runtime.library.getChildren(currentEntry.first, 0, 0)
 
         SonoraCastUiState(
-            serverStatus = status,
-            localIp = ip,
-            httpPort = port,
-            serverName = name,
-            deviceUuid = uuid,
-            trackCount = library.tracks.size,
-            artistCount = library.artistCount,
-            albumCount = library.albumCount,
-            genreCount = library.genreCount,
-            activeStreams = streams,
-            isScanning = scanning,
-            errorMessage = error,
-            logs = logs,
+            serverStatus = server.status,
+            localIp = server.ip,
+            httpPort = server.port,
+            serverName = server.name,
+            deviceUuid = server.uuid,
+            trackCount = runtime.library.tracks.size,
+            artistCount = runtime.library.artistCount,
+            albumCount = runtime.library.albumCount,
+            genreCount = runtime.library.genreCount,
+            activeStreams = runtime.streams,
+            isScanning = runtime.scanning,
+            errorMessage = runtime.error,
             currentBrowseContainerId = currentEntry.first,
             currentBrowseTitle = currentEntry.second,
             browseNodes = page.nodes,
-            browseStack = stack
+            browseStack = validStack
         )
     }.stateIn(
         scope = viewModelScope,
@@ -106,10 +135,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = SonoraCastUiState()
     )
 
+    fun ensureLibraryLoaded() {
+        coordinator.refreshNetworkAddress()
+        viewModelScope.launch {
+            coordinator.ensureLibraryLoaded()
+        }
+    }
+
     fun refreshLibraryAndNetwork() {
         coordinator.refreshNetworkAddress()
         viewModelScope.launch {
             coordinator.rescanLibrary()
+        }
+    }
+
+    fun startServer() {
+        val context = getApplication<Application>()
+        if (coordinator.serverStatus.value == ServerStatus.INACTIVE ||
+            coordinator.serverStatus.value == ServerStatus.ERROR
+        ) {
+            DlnaMediaService.start(context)
         }
     }
 
@@ -121,6 +166,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun clearLibraryOnPermissionRevoked() {
+        coordinator.clearLibrary()
+    }
+
     fun saveServerName(name: String) {
         viewModelScope.launch {
             coordinator.updateServerName(name)
@@ -129,6 +178,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openContainer(container: MediaNode.Container) {
         val current = browseStackFlow.value
+        if (current.lastOrNull()?.first == container.id) return
         browseStackFlow.value = current + (container.id to container.title)
     }
 

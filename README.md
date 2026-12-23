@@ -70,12 +70,12 @@ Consulta la documentación extendida en:
 
 ## Requisitos y permisos
 
-- **Android**: 8.0 (API 26) o superior (`targetSdk` 36).
+- **Android**: 7.0 (API 24) o superior (`targetSdk` 36).
 - **Red**: Wi-Fi local (ambos dispositivos en la misma subred LAN, sin aislamiento de clientes AP).
 - **Permisos declarados** en `app/src/main/AndroidManifest.xml`:
   - `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE`
   - `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `WAKE_LOCK`
-  - `READ_MEDIA_AUDIO` (Android 13+) / `READ_EXTERNAL_STORAGE` (Android 8.0–12L, `maxSdkVersion="32"`)
+  - `READ_MEDIA_AUDIO` (Android 13+) / `READ_EXTERNAL_STORAGE` (Android 7.0–12L, `maxSdkVersion="32"`)
   - `POST_NOTIFICATIONS` (Android 13+ para la notificación persistente del servicio)
 
 ---

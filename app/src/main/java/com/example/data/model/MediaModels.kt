@@ -12,7 +12,8 @@ data class AudioTrack(
     val mimeType: String,
     val fileExtension: String,
     val trackNumber: Int,
-    val contentUriString: String
+    val contentUriString: String,
+    val discNumber: Int = 0
 )
 
 sealed interface MediaNode {

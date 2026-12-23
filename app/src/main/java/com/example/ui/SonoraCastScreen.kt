@@ -25,6 +25,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -41,6 +43,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -48,6 +52,7 @@ import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Edit
@@ -87,8 +92,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -106,9 +113,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
@@ -116,8 +127,11 @@ import com.example.data.model.DlnaLogEntry
 import com.example.data.model.MediaNode
 import com.example.data.model.MusicLibrary
 import com.example.data.model.ServerStatus
+import com.example.data.prefs.ServerPreferencesRepository
 import com.example.dlna.content.DidlLiteBuilder
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
 fun SonoraCastScreen(
@@ -154,17 +168,39 @@ fun SonoraCastScreen(
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
-        viewModel.toggleServer()
+        viewModel.startServer()
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context, audioPermission) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    audioPermission
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted != hasAudioPermission) {
+                    hasAudioPermission = granted
+                    if (granted) {
+                        viewModel.refreshLibraryAndNetwork()
+                    } else {
+                        viewModel.clearLibraryOnPermissionRevoked()
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(hasAudioPermission) {
         if (hasAudioPermission) {
-            viewModel.refreshLibraryAndNetwork()
+            viewModel.ensureLibraryLoaded()
         }
     }
 
     var selectedTab by rememberSaveable { mutableStateOf(DashboardTab.LIBRARY) }
-    var editingName by rememberSaveable(state.serverName) { mutableStateOf(state.serverName) }
+    var editingName by rememberSaveable { mutableStateOf(state.serverName) }
     var isEditingName by rememberSaveable { mutableStateOf(false) }
 
     BackHandler(enabled = selectedTab == DashboardTab.LIBRARY && state.browseStack.size > 1) {
@@ -209,8 +245,10 @@ fun SonoraCastScreen(
                     BroadcastHeroCard(
                         state = state,
                         onToggleServer = {
+                            val isStopped = state.serverStatus == ServerStatus.INACTIVE ||
+                                state.serverStatus == ServerStatus.ERROR
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                state.serverStatus == ServerStatus.INACTIVE &&
+                                isStopped &&
                                 ContextCompat.checkSelfPermission(
                                     context,
                                     Manifest.permission.POST_NOTIFICATIONS
@@ -223,10 +261,18 @@ fun SonoraCastScreen(
                         },
                         onRefreshNetwork = { viewModel.refreshLibraryAndNetwork() },
                         onCopyUrl = { url ->
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("DLNA URL", url))
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("URL copiada: $url")
+                            if (state.localIp == "0.0.0.0") {
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar("Sin IP local activa (0.0.0.0). Conéctate a Wi-Fi.")
+                                }
+                            } else {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("DLNA URL", url))
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        if (cm != null) "URL copiada: $url" else "Portapapeles no disponible"
+                                    )
+                                }
                             }
                         }
                     )
@@ -242,7 +288,11 @@ fun SonoraCastScreen(
                         artistCount = state.artistCount,
                         albumCount = state.albumCount,
                         isScanning = state.isScanning,
-                        onEditingNameChange = { editingName = it },
+                        onEditingNameChange = { updated ->
+                            if (updated.length <= ServerPreferencesRepository.MAX_SERVER_NAME_LENGTH) {
+                                editingName = updated
+                            }
+                        },
                         onToggleEdit = {
                             if (isEditingName) {
                                 viewModel.saveServerName(editingName)
@@ -251,6 +301,10 @@ fun SonoraCastScreen(
                                 editingName = state.serverName
                                 isEditingName = true
                             }
+                        },
+                        onCancelEdit = {
+                            editingName = state.serverName
+                            isEditingName = false
                         },
                         onRescan = {
                             if (hasAudioPermission) {
@@ -294,7 +348,7 @@ fun SonoraCastScreen(
                                 )
                             }
                         ) {
-                            Text("Red (${state.logs.size})", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            ActivityTabLabel(logsFlow = viewModel.logs)
                         }
                         SegmentedButton(
                             selected = selectedTab == DashboardTab.VLC_GUIDE,
@@ -345,39 +399,11 @@ fun SonoraCastScreen(
                     }
 
                     DashboardTab.ACTIVITY -> {
-                        item(key = "logs_header") {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Tráfico SSDP, SOAP y HTTP",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onBackground
-                                )
-                                FilledTonalButton(
-                                    onClick = { viewModel.clearLogs() },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.DeleteSweep,
-                                        contentDescription = "Limpiar registro",
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Limpiar")
-                                }
-                            }
-                        }
-                        if (state.logs.isEmpty()) {
-                            item(key = "empty_logs") {
-                                EmptyLogsCard()
-                            }
-                        } else {
-                            items(items = state.logs, key = { it.id }) { entry ->
-                                LogEntryRow(entry = entry)
-                            }
+                        item(key = "activity_logs_panel") {
+                            ActivityLogsPanel(
+                                logsFlow = viewModel.logs,
+                                onClearLogs = viewModel::clearLogs
+                            )
                         }
                     }
 
@@ -508,17 +534,6 @@ private fun BroadcastHeroCard(
     val isStarting = state.serverStatus == ServerStatus.STARTING
     val descriptorUrl = "http://${state.localIp}:${state.httpPort}/description.xml"
 
-    val infiniteTransition = rememberInfiniteTransition(label = "radar_pulse")
-    val pulseProgress by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "pulse_progress"
-    )
-
     val cardBorder = if (isActive) {
         MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)
     } else {
@@ -531,19 +546,13 @@ private fun BroadcastHeroCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, cardBorder)
     ) {
-        val accentBrush = Brush.radialGradient(
-            colors = if (isActive) {
-                listOf(
-                    MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f),
-                    Color.Transparent
-                )
-            } else {
-                listOf(
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
-                    Color.Transparent
-                )
-            }
-        )
+        val tertiaryAccent = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
+        val primaryAccent = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
+        val accentBrush = remember(isActive, tertiaryAccent, primaryAccent) {
+            Brush.radialGradient(
+                colors = listOf(if (isActive) tertiaryAccent else primaryAccent, Color.Transparent)
+            )
+        }
 
         Column(
             modifier = Modifier
@@ -584,23 +593,17 @@ private fun BroadcastHeroCard(
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
                     }
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val center = Offset(size.width / 2f, size.height / 2f)
-                        val maxRadius = size.minDimension / 2f
-                        if (isActive) {
+                    if (isActive) {
+                        ActiveRadarRing(ringColor = ringColor)
+                    } else {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
                             drawCircle(
-                                color = ringColor.copy(alpha = (1f - pulseProgress) * 0.6f),
-                                radius = maxRadius * (0.45f + 0.55f * pulseProgress),
-                                center = center,
-                                style = Stroke(width = 2.dp.toPx())
+                                color = ringColor.copy(alpha = 0.3f),
+                                radius = (size.minDimension / 2f) * 0.62f,
+                                center = Offset(size.width / 2f, size.height / 2f),
+                                style = Stroke(width = 1.5.dp.toPx())
                             )
                         }
-                        drawCircle(
-                            color = ringColor.copy(alpha = 0.3f),
-                            radius = maxRadius * 0.62f,
-                            center = center,
-                            style = Stroke(width = 1.5.dp.toPx())
-                        )
                     }
                     Surface(
                         shape = CircleShape,
@@ -712,7 +715,7 @@ private fun BroadcastHeroCard(
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (isActive) MaterialTheme.colorScheme.error
                     else MaterialTheme.colorScheme.primary,
-                    contentColor = if (isActive) Color.White
+                    contentColor = if (isActive) MaterialTheme.colorScheme.onError
                     else MaterialTheme.colorScheme.onPrimary
                 )
             ) {
@@ -744,6 +747,37 @@ private fun BroadcastHeroCard(
 }
 
 @Composable
+private fun ActiveRadarRing(ringColor: Color) {
+    val infiniteTransition = rememberInfiniteTransition(label = "radar_pulse")
+    val pulseProgress by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "pulse_progress"
+    )
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val maxRadius = size.minDimension / 2f
+        drawCircle(
+            color = ringColor.copy(alpha = (1f - pulseProgress) * 0.6f),
+            radius = maxRadius * (0.45f + 0.55f * pulseProgress),
+            center = center,
+            style = Stroke(width = 2.dp.toPx())
+        )
+        drawCircle(
+            color = ringColor.copy(alpha = 0.3f),
+            radius = maxRadius * 0.62f,
+            center = center,
+            style = Stroke(width = 1.5.dp.toPx())
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun ServerConfigCard(
     serverName: String,
     editingName: String,
@@ -755,6 +789,7 @@ private fun ServerConfigCard(
     isScanning: Boolean,
     onEditingNameChange: (String) -> Unit,
     onToggleEdit: () -> Unit,
+    onCancelEdit: () -> Unit,
     onRescan: () -> Unit
 ) {
     Card(
@@ -780,6 +815,8 @@ private fun ServerConfigCard(
                         onValueChange = onEditingNameChange,
                         label = { Text(stringResource(R.string.server_name_label)) },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { onToggleEdit() }),
                         modifier = Modifier
                             .weight(1f)
                             .testTag("server_name_input"),
@@ -788,6 +825,18 @@ private fun ServerConfigCard(
                             unfocusedBorderColor = MaterialTheme.colorScheme.outline
                         )
                     )
+                    IconButton(
+                        onClick = onCancelEdit,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("cancel_name_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Cancelar edición",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 } else {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -813,7 +862,7 @@ private fun ServerConfigCard(
                 ) {
                     Icon(
                         imageVector = if (isEditing) Icons.Rounded.Check else Icons.Rounded.Edit,
-                        contentDescription = if (isEditing) "Guardar nombre" else "Editar nombre",
+                        contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(6.dp))
@@ -825,10 +874,14 @@ private fun ServerConfigCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     StatBadge(value = trackCount.toString(), label = "Pistas")
                     StatBadge(value = artistCount.toString(), label = "Artistas")
                     StatBadge(value = albumCount.toString(), label = "Álbumes")
@@ -847,7 +900,7 @@ private fun ServerConfigCard(
                     } else {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Reescanear biblioteca",
+                            contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -950,7 +1003,7 @@ private fun BrowseBreadcrumbBar(
             )
         }
         Text(
-            text = "$itemCount elementos",
+            text = if (itemCount == 1) "1 elemento" else "$itemCount elementos",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -972,7 +1025,10 @@ private fun MediaNodeRow(
     }
 
     val subtitle = when (node) {
-        is MediaNode.Container -> "${node.childCount} elementos • ${node.upnpClass.substringAfterLast('.')}"
+        is MediaNode.Container -> {
+            val countLabel = if (node.childCount == 1) "1 elemento" else "${node.childCount} elementos"
+            "$countLabel • ${node.upnpClass.substringAfterLast('.')}"
+        }
         is MediaNode.TrackItem -> {
             val duration = DidlLiteBuilder.formatDuration(node.track.durationMs)
             "${node.track.artist} • ${node.track.album} • $duration"
@@ -1048,7 +1104,7 @@ private fun MediaNodeRow(
                     color = MaterialTheme.colorScheme.surfaceVariant
                 ) {
                     Text(
-                        text = node.track.fileExtension.uppercase(),
+                        text = node.track.fileExtension.uppercase(Locale.ROOT),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
@@ -1094,6 +1150,62 @@ private fun EmptyLibraryCard(hasPermission: Boolean) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+@Composable
+private fun ActivityTabLabel(logsFlow: StateFlow<List<DlnaLogEntry>>) {
+    val logs by logsFlow.collectAsStateWithLifecycle()
+    Text("Red (${logs.size})", maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
+@Composable
+private fun ActivityLogsPanel(
+    logsFlow: StateFlow<List<DlnaLogEntry>>,
+    onClearLogs: () -> Unit
+) {
+    val logs by logsFlow.collectAsStateWithLifecycle()
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Tráfico SSDP, SOAP y HTTP",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+            FilledTonalButton(
+                onClick = onClearLogs,
+                modifier = Modifier.minimumInteractiveComponentSize()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteSweep,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Limpiar")
+            }
+        }
+        if (logs.isEmpty()) {
+            EmptyLogsCard()
+        } else {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                for (entry in logs) {
+                    key(entry.id) {
+                        LogEntryRow(entry = entry)
+                    }
+                }
+            }
         }
     }
 }
