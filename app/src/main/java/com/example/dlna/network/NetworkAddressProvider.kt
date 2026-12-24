@@ -31,14 +31,12 @@ object NetworkAddressProvider {
             for (addr in addresses) {
                 if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                     val host = addr.hostAddress ?: continue
-                    val priority = when {
-                        isPointToPoint -> 6
-                        !supportsMulticast -> 5
-                        iface.name.startsWith("wlan", ignoreCase = true) -> 0
-                        iface.name.startsWith("eth", ignoreCase = true) -> 1
-                        iface.name.startsWith("ap", ignoreCase = true) -> 2
-                        else -> 3
-                    }
+                    val priority = ipv4Priority(
+                        ifaceName = iface.name,
+                        isPointToPoint = isPointToPoint,
+                        supportsMulticast = supportsMulticast,
+                        isSiteLocal = addr.isSiteLocalAddress
+                    )
                     candidates.add(priority to LocalNetworkInfo(host, iface))
                 }
             }
@@ -46,5 +44,22 @@ object NetworkAddressProvider {
 
         val best = candidates.minByOrNull { it.first }?.second
         return best ?: LocalNetworkInfo(ipv4Address = "0.0.0.0", networkInterface = null)
+    }
+
+    internal fun ipv4Priority(
+        ifaceName: String,
+        isPointToPoint: Boolean,
+        supportsMulticast: Boolean,
+        isSiteLocal: Boolean
+    ): Int {
+        val ifacePriority = when {
+            isPointToPoint -> 6
+            !supportsMulticast -> 5
+            ifaceName.startsWith("wlan", ignoreCase = true) -> 0
+            ifaceName.startsWith("eth", ignoreCase = true) -> 1
+            ifaceName.startsWith("ap", ignoreCase = true) -> 2
+            else -> 3
+        }
+        return if (isSiteLocal) ifacePriority else ifacePriority + 10
     }
 }

@@ -401,4 +401,468 @@ class DlnaProtocolTest {
         val updated = ssdp.buildNotifyMessage("upnp:rootdevice", "uuid:test", "ssdp:alive", true)
         assertTrue(updated.contains("CONFIGID.UPNP.ORG: 2\r\n"))
     }
+
+    @Test
+    fun allowedBaseUrlHostAcceptsLocalOrActiveIpAndRejectsForeignHosts() {
+        assertTrue(DlnaHttpServer.isAllowedBaseUrlHost("192.168.1.50:8200", "192.168.1.50"))
+        assertTrue(DlnaHttpServer.isAllowedBaseUrlHost("localhost:8200", "192.168.1.50"))
+        assertTrue(DlnaHttpServer.isAllowedBaseUrlHost("127.0.0.1:8200", "192.168.1.50"))
+        assertTrue(DlnaHttpServer.isAllowedBaseUrlHost("[::1]:8200", "192.168.1.50"))
+        assertFalse(DlnaHttpServer.isAllowedBaseUrlHost("evil.com:8200", "192.168.1.50"))
+        assertFalse(DlnaHttpServer.isAllowedBaseUrlHost("10.0.0.99:8200", "192.168.1.50"))
+    }
+
+    @Test
+    fun musicLibrarySearchEvaluatesAndOrAndFieldScope() {
+        val lib = MusicLibrary(
+            listOf(
+                AudioTrack(1L, "Love of My Life", "Queen", "A Night at the Opera", 10L, "Rock", 218_000L, 1000L, "audio/mpeg", "mp3", 9, "content://1"),
+                AudioTrack(2L, "Love Song", "The Cure", "Disintegration", 11L, "Rock", 208_000L, 1000L, "audio/mpeg", "mp3", 5, "content://2"),
+                AudioTrack(3L, "Queen of Hearts", "Juice Newton", "Juice", 12L, "Country", 205_000L, 1000L, "audio/mpeg", "mp3", 2, "content://3")
+            )
+        )
+
+        val andMatch = lib.search(
+            MusicLibrary.ID_ROOT,
+            "dc:title contains \"Love\" and upnp:artist contains \"Queen\"",
+            0,
+            10
+        )
+        assertEquals(1, andMatch.totalMatches)
+        assertEquals("Love of My Life", andMatch.nodes.first().title)
+
+        val fieldScoped = lib.search(
+            MusicLibrary.ID_ROOT,
+            "upnp:artist contains \"Queen\"",
+            0,
+            10
+        )
+        assertEquals(1, fieldScoped.totalMatches)
+        assertEquals("Love of My Life", fieldScoped.nodes.first().title)
+
+        val orMatch = lib.search(
+            MusicLibrary.ID_ROOT,
+            "upnp:artist contains \"Queen\" or upnp:artist contains \"Cure\"",
+            0,
+            10
+        )
+        assertEquals(2, orMatch.totalMatches)
+    }
+
+    @Test
+    fun chunkSizeTokensDigitsRangesAndExtensionsValidateStrictly() {
+        assertTrue(DlnaHttpServer.isValidChunkSizeToken("0"))
+        assertTrue(DlnaHttpServer.isValidChunkSizeToken("1aF"))
+        assertFalse(DlnaHttpServer.isValidChunkSizeToken("+5"))
+        assertFalse(DlnaHttpServer.isValidChunkSizeToken("-1"))
+        assertFalse(DlnaHttpServer.isValidChunkSizeToken(""))
+        assertFalse(DlnaHttpServer.isValidChunkSizeToken("1g"))
+
+        assertTrue(DlnaHttpServer.isDigitsOnly("101"))
+        assertFalse(DlnaHttpServer.isDigitsOnly("+101"))
+        assertFalse(DlnaHttpServer.isDigitsOnly("-1"))
+        assertFalse(DlnaHttpServer.isDigitsOnly(""))
+
+        assertEquals(
+            DlnaHttpServer.Companion.ByteRangeResult.None,
+            DlnaHttpServer.parseByteRangeResult("bytes=0-abc", 1000L)
+        )
+        assertEquals(
+            DlnaHttpServer.Companion.ByteRangeResult.Unsatisfiable,
+            DlnaHttpServer.parseByteRangeResult("bytes=1500-2000", 1000L)
+        )
+        assertEquals(
+            DlnaHttpServer.Companion.ByteRangeResult.Satisfiable(0L, 99L),
+            DlnaHttpServer.parseByteRangeResult("bytes=0-99", 1000L)
+        )
+        assertEquals(
+            DlnaHttpServer.Companion.ByteRangeResult.None,
+            DlnaHttpServer.parseByteRangeResult("bytes=0-99, 200-299", 1000L)
+        )
+
+        assertTrue(DlnaHttpServer.isValidHttpVersion("HTTP/1.1"))
+        assertTrue(DlnaHttpServer.isValidHttpVersion("HTTP/1.0"))
+        assertTrue(DlnaHttpServer.isValidHttpVersion("HTTP/2"))
+        assertFalse(DlnaHttpServer.isValidHttpVersion("HTTP/1.1 EXTRA"))
+        assertFalse(DlnaHttpServer.isValidHttpVersion("FOO/1.1"))
+        assertFalse(DlnaHttpServer.isValidHttpVersion("HTTP/a.b"))
+
+        assertTrue(com.example.data.media.MediaStoreAudioScanner.isAlphanumericExtension("m4a"))
+        assertFalse(com.example.data.media.MediaStoreAudioScanner.isAlphanumericExtension("mp3!"))
+        assertFalse(com.example.data.media.MediaStoreAudioScanner.isAlphanumericExtension("a-b"))
+        assertFalse(com.example.data.media.MediaStoreAudioScanner.isAlphanumericExtension("mp3 "))
+    }
+
+    @Test
+    fun musicLibrarySearchHandlesNegationParenthesesEscapedQuotesAndInvalidQueries() {
+        val lib = MusicLibrary(
+            listOf(
+                AudioTrack(1L, "Time", "Pink Floyd", "Dark Side", 10L, "Rock", 413_000L, 1000L, "audio/mpeg", "mp3", 4, "content://1"),
+                AudioTrack(2L, "Money", "Pink Floyd", "Dark Side", 10L, "Rock", 382_000L, 1000L, "audio/mpeg", "mp3", 6, "content://2"),
+                AudioTrack(3L, "Rock \"Roll\"", "Led Zeppelin", "IV", 11L, "Rock", 220_000L, 1000L, "audio/mpeg", "mp3", 2, "content://3"),
+                AudioTrack(4L, "Blue in Green", "Miles Davis", "Kind of Blue", 12L, "Jazz", 327_000L, 1000L, "audio/mpeg", "mp3", 3, "content://4")
+            )
+        )
+
+        val negated = lib.search(
+            MusicLibrary.ID_ROOT,
+            "upnp:genre doesNotContain \"Rock\"",
+            0,
+            10
+        )
+        assertEquals(1, negated.totalMatches)
+        assertEquals("Blue in Green", negated.nodes.first().title)
+
+        val notEqual = lib.search(
+            MusicLibrary.ID_ROOT,
+            "upnp:artist != \"Pink Floyd\"",
+            0,
+            10
+        )
+        assertEquals(2, notEqual.totalMatches)
+
+        val parenthesized = lib.search(
+            MusicLibrary.ID_ROOT,
+            "upnp:class derivedfrom \"object.item.audioItem\" and (dc:title contains \"Time\" or dc:title contains \"Money\")",
+            0,
+            10
+        )
+        assertEquals(2, parenthesized.totalMatches)
+
+        val escapedQuote = lib.search(
+            MusicLibrary.ID_ROOT,
+            "dc:title contains \"Rock \\\"Roll\\\"\"",
+            0,
+            10
+        )
+        assertEquals(1, escapedQuote.totalMatches)
+        assertEquals("Rock \"Roll\"", escapedQuote.nodes.first().title)
+
+        val invalidUnparseable = lib.search(MusicLibrary.ID_ROOT, "foobar", 0, 10)
+        assertEquals(0, invalidUnparseable.totalMatches)
+
+        val incompleteClause = lib.search(MusicLibrary.ID_ROOT, "dc:title contains", 0, 10)
+        assertEquals(0, incompleteClause.totalMatches)
+
+        // Deep nesting must fail closed without StackOverflowError
+        val deeplyNested = "(".repeat(80) + "dc:title contains \"Time\"" + ")".repeat(80)
+        assertEquals(0, lib.search(MusicLibrary.ID_ROOT, deeplyNested, 0, 10).totalMatches)
+
+        // derivedfrom must respect dot segment boundaries
+        val badPrefix = lib.search(MusicLibrary.ID_ROOT, "upnp:class derivedfrom \"object.item.audio\"", 0, 10)
+        assertEquals(0, badPrefix.totalMatches)
+        val exactClass = lib.search(MusicLibrary.ID_ROOT, "upnp:class derivedfrom \"object.item.audioItem.musicTrack\"", 0, 10)
+        assertEquals(4, exactClass.totalMatches)
+
+        // Unspaced = and != operators
+        val unspacedEq = lib.search(MusicLibrary.ID_ROOT, "dc:title=\"Time\"", 0, 10)
+        assertEquals(1, unspacedEq.totalMatches)
+        assertEquals("Time", unspacedEq.nodes.first().title)
+        val unspacedNeq = lib.search(MusicLibrary.ID_ROOT, "upnp:artist!=\"Pink Floyd\"", 0, 10)
+        assertEquals(2, unspacedNeq.totalMatches)
+
+        // UPnP exists operator
+        val genreExists = lib.search(MusicLibrary.ID_ROOT, "upnp:genre exists true", 0, 10)
+        assertEquals(4, genreExists.totalMatches)
+        val genreMissing = lib.search(MusicLibrary.ID_ROOT, "upnp:genre exists false", 0, 10)
+        assertEquals(0, genreMissing.totalMatches)
+    }
+
+    @Test
+    fun requestPathExtractionBootIdAndPaginationValidationWorkStrictly() {
+        assertEquals("/media/12.mp3", DlnaHttpServer.extractRequestPath("/media/12.mp3?foo=bar"))
+        assertEquals("/media/12.mp3", DlnaHttpServer.extractRequestPath("http://192.168.1.50:8200/media/12.mp3?foo=bar"))
+        assertEquals("/", DlnaHttpServer.extractRequestPath("http://192.168.1.50:8200"))
+        assertEquals("/description.xml", DlnaHttpServer.extractRequestPath("http://192.168.1.50:8200/description.xml#top"))
+
+        val boot1 = SsdpServer.nextBootId()
+        val boot2 = SsdpServer.nextBootId()
+        assertTrue(boot2 > boot1 || (boot1 == 0x7FFFFFFF && boot2 == 1))
+
+        val handler = ContentDirectoryHandler(
+            libraryProvider = { MusicLibrary(emptyList()) },
+            onLog = { _, _ -> }
+        )
+        val badIndex = handler.handle(
+            com.example.dlna.xml.SoapRequest(
+                actionName = "Browse",
+                arguments = mapOf("ObjectID" to MusicLibrary.ID_ROOT, "StartingIndex" to "abc")
+            ),
+            "http://192.168.1.50:8200"
+        )
+        assertFalse(badIndex.isSuccess)
+        assertTrue(badIndex.xmlBody.contains("<errorCode>402</errorCode>"))
+
+        val signedCount = handler.handle(
+            com.example.dlna.xml.SoapRequest(
+                actionName = "Search",
+                arguments = mapOf("ContainerID" to MusicLibrary.ID_ROOT, "RequestedCount" to "+10")
+            ),
+            "http://192.168.1.50:8200"
+        )
+        assertFalse(signedCount.isSuccess)
+        assertTrue(signedCount.xmlBody.contains("<errorCode>402</errorCode>"))
+
+        val overflowIndex = handler.handle(
+            com.example.dlna.xml.SoapRequest(
+                actionName = "Browse",
+                arguments = mapOf("ObjectID" to MusicLibrary.ID_ROOT, "StartingIndex" to "999999999999")
+            ),
+            "http://192.168.1.50:8200"
+        )
+        assertFalse(overflowIndex.isSuccess)
+        assertTrue(overflowIndex.xmlBody.contains("<errorCode>402</errorCode>"))
+
+        val invalidSearch = handler.handle(
+            com.example.dlna.xml.SoapRequest(
+                actionName = "Search",
+                arguments = mapOf("ContainerID" to MusicLibrary.ID_ROOT, "SearchCriteria" to "foobar")
+            ),
+            "http://192.168.1.50:8200"
+        )
+        assertFalse(invalidSearch.isSuccess)
+        assertTrue(invalidSearch.xmlBody.contains("<errorCode>708</errorCode>"))
+
+        val flatChain = (1..80).joinToString(" or ") { "\"x\"" }
+        val lib = MusicLibrary(emptyList())
+        assertNull(lib.searchOrNull(MusicLibrary.ID_ROOT, flatChain, 0, 10))
+        val tooManyClauses = handler.handle(
+            com.example.dlna.xml.SoapRequest(
+                actionName = "Search",
+                arguments = mapOf("ContainerID" to MusicLibrary.ID_ROOT, "SearchCriteria" to flatChain)
+            ),
+            "http://192.168.1.50:8200"
+        )
+        assertFalse(tooManyClauses.isSuccess)
+        assertTrue(tooManyClauses.xmlBody.contains("<errorCode>708</errorCode>"))
+
+        assertEquals(12L, DlnaHttpServer.parseMediaTrackId("12"))
+        assertEquals(12L, DlnaHttpServer.parseMediaTrackId("12.mp3"))
+        assertEquals(12L, DlnaHttpServer.parseMediaTrackId("12.m4a"))
+        assertNull(DlnaHttpServer.parseMediaTrackId("12."))
+        assertNull(DlnaHttpServer.parseMediaTrackId("12.mp3.bak"))
+        assertNull(DlnaHttpServer.parseMediaTrackId("12/34.mp3"))
+        assertNull(DlnaHttpServer.parseMediaTrackId(""))
+    }
+
+    @Test
+    fun hostPortValidationArtistCoverAndPageSizeCapWorkCorrectly() {
+        assertTrue(DlnaHttpServer.isAllowedBaseUrlHost("192.168.1.50:8200", "192.168.1.50", serverPort = 8200))
+        assertTrue(DlnaHttpServer.isAllowedBaseUrlHost("localhost:8200", "192.168.1.50", serverPort = 8200))
+        assertTrue(DlnaHttpServer.isAllowedBaseUrlHost("[::1]:8200", "192.168.1.50", serverPort = 8200))
+        assertFalse(DlnaHttpServer.isAllowedBaseUrlHost("192.168.1.50:9999", "192.168.1.50", serverPort = 8200))
+        assertFalse(DlnaHttpServer.isAllowedBaseUrlHost("192.168.1.50", "192.168.1.50", serverPort = 8200))
+        assertFalse(DlnaHttpServer.isAllowedBaseUrlHost("0.0.0.0:8200", "0.0.0.0", serverPort = 8200))
+
+        val artistTracks = listOf(
+            AudioTrack(1L, "Intro", "Daft Punk", "A", 0L, "Electronic", 100_000L, 1000L, "audio/mpeg", "mp3", 1, "content://1"),
+            AudioTrack(2L, "One More Time", "Daft Punk", "Discovery", 42L, "Electronic", 320_000L, 1000L, "audio/mpeg", "mp3", 1, "content://2")
+        )
+        val artistLib = MusicLibrary(artistTracks)
+        val artistNode = artistLib.getChildren(MusicLibrary.ID_ARTISTS, 0, 10).nodes.first() as com.example.data.model.MediaNode.Container
+        assertEquals(42L, artistNode.albumArtAlbumId)
+
+        val largeTracks = (1L..600L).map { idx ->
+            AudioTrack(idx, "Track $idx", "Artist", "Album", 10L, "Rock", 180_000L, 1000L, "audio/mpeg", "mp3", idx.toInt(), "content://$idx")
+        }
+        val handler = ContentDirectoryHandler(
+            libraryProvider = { MusicLibrary(largeTracks) },
+            onLog = { _, _ -> }
+        )
+        val browseAll = handler.handle(
+            com.example.dlna.xml.SoapRequest(
+                actionName = "Browse",
+                arguments = mapOf("ObjectID" to MusicLibrary.ID_ALL_TRACKS, "RequestedCount" to "0")
+            ),
+            "http://192.168.1.50:8200"
+        )
+        assertTrue(browseAll.isSuccess)
+        assertTrue(browseAll.xmlBody.contains("<NumberReturned>${ContentDirectoryHandler.MAX_PAGE_SIZE}</NumberReturned>"))
+        assertTrue(browseAll.xmlBody.contains("<TotalMatches>600</TotalMatches>"))
+
+        val searchHuge = handler.handle(
+            com.example.dlna.xml.SoapRequest(
+                actionName = "Search",
+                arguments = mapOf("ContainerID" to MusicLibrary.ID_ROOT, "SearchCriteria" to "*", "RequestedCount" to "5000")
+            ),
+            "http://192.168.1.50:8200"
+        )
+        assertTrue(searchHuge.isSuccess)
+        assertTrue(searchHuge.xmlBody.contains("<NumberReturned>${ContentDirectoryHandler.MAX_PAGE_SIZE}</NumberReturned>"))
+        assertTrue(searchHuge.xmlBody.contains("<TotalMatches>600</TotalMatches>"))
+    }
+
+    @Test
+    fun capabilitiesIpv4PriorityEmptyExtensionAndSoapEntityGuardWorkCorrectly() {
+        val handler = ContentDirectoryHandler(
+            libraryProvider = { MusicLibrary(emptyList()) },
+            onLog = { _, _ -> }
+        )
+        val searchCaps = handler.handle(
+            com.example.dlna.xml.SoapRequest("GetSearchCapabilities", emptyMap()),
+            "http://192.168.1.50:8200"
+        )
+        assertTrue(searchCaps.isSuccess)
+        assertTrue(searchCaps.xmlBody.contains("upnp:class"))
+        assertTrue(searchCaps.xmlBody.contains("dc:creator"))
+
+        val sortCaps = handler.handle(
+            com.example.dlna.xml.SoapRequest("GetSortCapabilities", emptyMap()),
+            "http://192.168.1.50:8200"
+        )
+        assertTrue(sortCaps.isSuccess)
+        assertTrue(sortCaps.xmlBody.contains("<SortCaps></SortCaps>"))
+
+        assertEquals(0, com.example.dlna.network.NetworkAddressProvider.ipv4Priority("wlan0", isPointToPoint = false, supportsMulticast = true, isSiteLocal = true))
+        assertEquals(1, com.example.dlna.network.NetworkAddressProvider.ipv4Priority("eth0", isPointToPoint = false, supportsMulticast = true, isSiteLocal = true))
+        assertEquals(2, com.example.dlna.network.NetworkAddressProvider.ipv4Priority("ap0", isPointToPoint = false, supportsMulticast = true, isSiteLocal = true))
+        assertEquals(3, com.example.dlna.network.NetworkAddressProvider.ipv4Priority("rndis0", isPointToPoint = false, supportsMulticast = true, isSiteLocal = true))
+        assertEquals(5, com.example.dlna.network.NetworkAddressProvider.ipv4Priority("wlan0", isPointToPoint = false, supportsMulticast = false, isSiteLocal = true))
+        assertEquals(6, com.example.dlna.network.NetworkAddressProvider.ipv4Priority("tun0", isPointToPoint = true, supportsMulticast = true, isSiteLocal = true))
+        assertEquals(10, com.example.dlna.network.NetworkAddressProvider.ipv4Priority("wlan0", isPointToPoint = false, supportsMulticast = true, isSiteLocal = false))
+
+        val extTracks = listOf(
+            AudioTrack(99L, "No Ext", "Artist", "Album", 1L, "Rock", 120_000L, 1000L, "audio/mpeg", "", 1, "content://99"),
+            AudioTrack(100L, "M4A", "Artist", "Album", 1L, "Rock", 120_000L, 1000L, "audio/mp4", "m4a", 2, "content://100")
+        )
+        val didl = DidlLiteBuilder.buildDidlLite(
+            MusicLibrary(extTracks).getChildren(MusicLibrary.ID_ALL_TRACKS, 0, 10).nodes,
+            "http://192.168.1.50:8200"
+        )
+        assertTrue(didl.contains("/media/99</res>"))
+        assertFalse(didl.contains("/media/99.</res>"))
+        assertTrue(didl.contains("/media/100.m4a</res>"))
+
+        val validSoap = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+              <s:Body>
+                <u:Browse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1">
+                  <ObjectID>0</ObjectID>
+                </u:Browse>
+              </s:Body>
+            </s:Envelope>
+        """.trimIndent()
+        val parsed = SoapParser.parse(null, validSoap)
+        assertEquals("Browse", parsed.actionName)
+        assertEquals("0", parsed.arguments["ObjectID"])
+    }
+
+    @Test(expected = SAXException::class)
+    fun soapParserRejectsDoctypeDeclaration() {
+        val xxeXml = """
+            <!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+            <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+              <s:Body><u:Browse><ObjectID>&xxe;</ObjectID></u:Browse></s:Body>
+            </s:Envelope>
+        """.trimIndent()
+        SoapParser.parse(null, xxeXml)
+    }
+
+    @Test(expected = SAXException::class)
+    fun soapParserRejectsMismatchedHeaderAndBodyAction() {
+        val bodyXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+              <s:Body>
+                <u:Search xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1">
+                  <ContainerID>0</ContainerID>
+                </u:Search>
+              </s:Body>
+            </s:Envelope>
+        """.trimIndent()
+        SoapParser.parse("\"urn:schemas-upnp-org:service:ContentDirectory:1#Browse\"", bodyXml)
+    }
+
+    @Test
+    fun highAndMediumAuditFixesWorkWithoutRegressions() {
+        // MIME parameter stripping keeps audio/mp4 without restrictive profile
+        val m4aExpected = "http-get:*:audio/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        assertEquals(m4aExpected, DidlLiteBuilder.buildProtocolInfo("audio/mp4; codecs=mp4a.40.2"))
+        assertTrue(DidlLiteBuilder.buildProtocolInfo("audio/mpeg\r\nX-Evil: 1").startsWith("http-get:*:audio/mpeg:DLNA.ORG_PN=MP3;"))
+
+        // GENA sendEvents="no" in SCPDs
+        assertFalse(UpnpDescriptors.CONTENT_DIRECTORY_SCPD.contains("sendEvents=\"yes\""))
+        assertFalse(UpnpDescriptors.CONNECTION_MANAGER_SCPD.contains("sendEvents=\"yes\""))
+
+        // Album art inSampleSize calculation
+        assertEquals(1, DlnaHttpServer.calculateInSampleSize(400, 400, 400))
+        assertEquals(4, DlnaHttpServer.calculateInSampleSize(1600, 1200, 400))
+        assertEquals(8, DlnaHttpServer.calculateInSampleSize(3200, 3200, 400))
+
+        // Explicit persistent bootId in SsdpServer
+        val ssdp = SsdpServer(
+            deviceUuid = "12345678-1234-1234-1234-1234567890ab",
+            localIp = "192.168.1.50",
+            httpPort = 8200,
+            networkInterface = null,
+            onLog = { _, _ -> },
+            bootId = 4242
+        )
+        assertTrue(ssdp.buildNotifyMessage("upnp:rootdevice", "uuid:test", "ssdp:alive", true).contains("BOOTID.UPNP.ORG: 4242\r\n"))
+
+        // MusicLibrary: Collator sorting, exists flags, parentId on container browse, root container search, JPEG_SM
+        val lib = MusicLibrary(
+            listOf(
+                AudioTrack(
+                    id = 1L,
+                    title = "Barco",
+                    artist = "Zebra",
+                    album = "Segundo",
+                    albumId = 20L,
+                    genre = "Música",
+                    durationMs = 120_000L,
+                    sizeBytes = 1000L,
+                    mimeType = "audio/mpeg",
+                    fileExtension = "mp3",
+                    trackNumber = 1,
+                    contentUriString = "content://1",
+                    hasArtistMetadata = true,
+                    hasAlbumMetadata = true,
+                    hasGenreMetadata = false
+                ),
+                AudioTrack(
+                    id = 2L,
+                    title = "África",
+                    artist = "Artista desconocido",
+                    album = "Álbum desconocido",
+                    albumId = 21L,
+                    genre = "Rock",
+                    durationMs = 120_000L,
+                    sizeBytes = 1000L,
+                    mimeType = "audio/mp4",
+                    fileExtension = "m4a",
+                    trackNumber = 1,
+                    contentUriString = "content://2",
+                    hasArtistMetadata = false,
+                    hasAlbumMetadata = false,
+                    hasGenreMetadata = true
+                )
+            )
+        )
+
+        val allTitles = lib.getChildren(MusicLibrary.ID_ALL_TRACKS, 0, 10).nodes.map { it.title }
+        assertEquals(listOf("África", "Barco"), allTitles)
+
+        assertEquals(1, lib.search(MusicLibrary.ID_ROOT, "upnp:genre exists true", 0, 10).totalMatches)
+        assertEquals(1, lib.search(MusicLibrary.ID_ROOT, "upnp:genre exists false", 0, 10).totalMatches)
+        assertEquals(1, lib.search(MusicLibrary.ID_ROOT, "upnp:artist exists false", 0, 10).totalMatches)
+
+        val albumContainer = lib.getChildren(MusicLibrary.ID_ALBUMS, 0, 10).nodes.first() as com.example.data.model.MediaNode.Container
+        val albumChild = lib.getChildren(albumContainer.id, 0, 10).nodes.first()
+        assertEquals(albumContainer.id, albumChild.parentId)
+
+        val albumSearch = lib.search(
+            MusicLibrary.ID_ROOT,
+            "upnp:class derivedfrom \"object.container.album.musicAlbum\" and dc:title contains \"Segundo\"",
+            0,
+            10
+        )
+        assertEquals(1, albumSearch.totalMatches)
+        assertEquals("Segundo", albumSearch.nodes.first().title)
+
+        val didl = DidlLiteBuilder.buildDidlLite(listOf(albumContainer), "http://192.168.1.50:8200")
+        assertTrue(didl.contains("dlna:profileID=\"JPEG_SM\""))
+        assertFalse(didl.contains("dlna:profileID=\"JPEG_TN\""))
+    }
 }

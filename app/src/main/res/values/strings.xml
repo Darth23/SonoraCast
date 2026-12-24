@@ -15,4 +15,6 @@
     <string name="notification_channel_desc">Mantiene activo el servidor de medios DLNA para reproducción en red local</string>
     <string name="notification_title">SonoraCast activo</string>
     <string name="notification_stop_action">Detener</string>
+    <string name="port_locked_while_active">detén el servidor para cambiarlo</string>
+    <string name="local_network_security_notice">Aviso: DLNA transmite por HTTP sin cifrar dentro de tu red local. Úsalo solo en redes Wi-Fi de confianza y detén el servidor cuando no lo necesites.</string>
 </resources>

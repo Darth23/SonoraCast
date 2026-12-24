@@ -13,7 +13,10 @@ data class AudioTrack(
     val fileExtension: String,
     val trackNumber: Int,
     val contentUriString: String,
-    val discNumber: Int = 0
+    val discNumber: Int = 0,
+    val hasArtistMetadata: Boolean = true,
+    val hasAlbumMetadata: Boolean = true,
+    val hasGenreMetadata: Boolean = true
 )
 
 sealed interface MediaNode {

@@ -1,11 +1,15 @@
 package com.example.service
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import androidx.core.content.ContextCompat
 import com.example.data.media.MediaStoreAudioScanner
 import com.example.data.model.DlnaLogEntry
 import com.example.data.model.MusicLibrary
@@ -60,6 +64,14 @@ class DlnaServerCoordinator private constructor(context: Context) {
 
     @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var apStateReceiver: BroadcastReceiver? = null
+
+    private var activeSsdpInterfaceName: String? = null
+    private var lastValidIp: String? = null
+    private var activeBootId: Int = 1
+    private var needsSsdpRejoin = false
 
     private val _serverStatus = MutableStateFlow(ServerStatus.INACTIVE)
     val serverStatus: StateFlow<ServerStatus> = _serverStatus.asStateFlow()
@@ -137,16 +149,19 @@ class DlnaServerCoordinator private constructor(context: Context) {
                         return@withContext _musicLibrary.value
                     }
                     systemUpdateId.incrementAndGet()
-                    if (_errorMessage.value == SCAN_WARNING_MESSAGE) {
-                        _errorMessage.value = null
-                    }
+                    httpServer?.clearMissingArtCache()
+                    _errorMessage.update { if (it == SCAN_WARNING_MESSAGE) null else it }
                     appendLog("Media", "Biblioteca indexada: ${lib.tracks.size} canciones, ${lib.albumCount} álbumes")
                     lib
                 } else {
                     val stillCurrent = synchronized(libraryStateLock) { scanGeneration == startGen }
                     if (stillCurrent) {
-                        if (_serverStatus.value != ServerStatus.ERROR) {
-                            _errorMessage.value = SCAN_WARNING_MESSAGE
+                        _errorMessage.update { current ->
+                            if (_serverStatus.value != ServerStatus.ERROR && current == null) {
+                                SCAN_WARNING_MESSAGE
+                            } else {
+                                current
+                            }
                         }
                         appendLog("Media", "No se pudo leer la biblioteca de audio (permiso o error temporal)")
                     }
@@ -169,6 +184,7 @@ class DlnaServerCoordinator private constructor(context: Context) {
                 false
             }
         }
+        httpServer?.clearArtCaches()
         if (didClear) {
             systemUpdateId.incrementAndGet()
             appendLog("Media", "Permiso de audio revocado; biblioteca vaciada")
@@ -184,6 +200,7 @@ class DlnaServerCoordinator private constructor(context: Context) {
     suspend fun updateServerName(newName: String) {
         val sanitized = ServerPreferencesRepository.sanitizeServerName(newName)
         prefsRepo.updateServerName(sanitized)
+        _serverName.value = sanitized
         if (_serverStatus.value == ServerStatus.ACTIVE) {
             ssdpServer?.reannounce(incrementConfigId = true)
         }
@@ -228,6 +245,8 @@ class DlnaServerCoordinator private constructor(context: Context) {
 
                 val netInfo = NetworkAddressProvider.resolveLocalNetwork()
                 _localIp.value = netInfo.ipv4Address
+                val bootId = prefsRepo.allocateNextBootId()
+                activeBootId = bootId
 
                 val contentDir = ContentDirectoryHandler(
                     libraryProvider = { _musicLibrary.value },
@@ -252,19 +271,30 @@ class DlnaServerCoordinator private constructor(context: Context) {
                 httpServer = http
                 _activeHttpPort.value = config.httpPort
 
-                val ssdp = SsdpServer(
-                    deviceUuid = config.deviceUuid,
-                    localIp = netInfo.ipv4Address,
-                    httpPort = config.httpPort,
-                    networkInterface = netInfo.networkInterface,
-                    onLog = ::appendLog
-                )
-                ssdp.start()
-                ssdpServer = ssdp
+                if (netInfo.ipv4Address != "0.0.0.0") {
+                    lastValidIp = netInfo.ipv4Address
+                    val ssdp = SsdpServer(
+                        deviceUuid = config.deviceUuid,
+                        localIp = netInfo.ipv4Address,
+                        httpPort = config.httpPort,
+                        networkInterface = netInfo.networkInterface,
+                        onLog = ::appendLog,
+                        bootId = bootId
+                    )
+                    ssdp.start()
+                    ssdpServer = ssdp
+                    activeSsdpInterfaceName = netInfo.networkInterface?.name
+                    needsSsdpRejoin = false
+                    appendLog("UPnP", "Servidor '${config.serverName}' activo en ${netInfo.ipv4Address}:${config.httpPort}")
+                } else {
+                    ssdpServer = null
+                    activeSsdpInterfaceName = null
+                    needsSsdpRejoin = true
+                    appendLog("UPnP", "Servidor HTTP activo en puerto ${config.httpPort}; esperando Wi-Fi para iniciar SSDP")
+                }
 
                 registerNetworkCallback()
                 _serverStatus.value = ServerStatus.ACTIVE
-                appendLog("UPnP", "Servidor '${config.serverName}' activo en ${netInfo.ipv4Address}:${config.httpPort}")
                 gen
             }
         } catch (ce: CancellationException) {
@@ -296,12 +326,15 @@ class DlnaServerCoordinator private constructor(context: Context) {
         val prevHttp = httpServer
         ssdpServer = null
         httpServer = null
+        activeSsdpInterfaceName = null
+        lastValidIp = null
+        needsSsdpRejoin = false
         runCatching { prevSsdp?.stop() }
         runCatching { prevHttp?.stop() }
         _activeStreams.value = 0
     }
 
-    suspend fun stopServer(expectedGeneration: Long? = null) = withContext(Dispatchers.IO) {
+    suspend fun stopServer(expectedGeneration: Long? = null) = withContext(Dispatchers.IO + NonCancellable) {
         lifecycleMutex.withLock {
             if (expectedGeneration != null && lifecycleGeneration.get() != expectedGeneration) {
                 return@withLock
@@ -312,6 +345,9 @@ class DlnaServerCoordinator private constructor(context: Context) {
             val prevHttp = httpServer
             ssdpServer = null
             httpServer = null
+            activeSsdpInterfaceName = null
+            lastValidIp = null
+            needsSsdpRejoin = false
             runCatching { prevSsdp?.stop() }
             runCatching { prevHttp?.stop() }
             _activeStreams.value = 0
@@ -323,75 +359,148 @@ class DlnaServerCoordinator private constructor(context: Context) {
         }
     }
 
-    private suspend fun syncNetworkStateAndReannounce() {
+    private suspend fun syncNetworkStateAndReannounce(forceRejoin: Boolean = false) {
         lifecycleMutex.withLock {
-            val netInfo = NetworkAddressProvider.resolveLocalNetwork()
-            val previousIp = _localIp.value
-            _localIp.value = netInfo.ipv4Address
+            syncNetworkStateLocked(forceRejoin = forceRejoin)
+        }
+    }
 
-            if (_serverStatus.value != ServerStatus.ACTIVE) return@withLock
-            if (netInfo.ipv4Address == previousIp || netInfo.ipv4Address == "0.0.0.0") return@withLock
+    private fun syncNetworkStateLocked(forceRejoin: Boolean = false) {
+        val netInfo = NetworkAddressProvider.resolveLocalNetwork()
+        val previousIp = lastValidIp ?: _localIp.value
+        val currentInterfaceName = netInfo.networkInterface?.name
+        _localIp.value = netInfo.ipv4Address
 
-            val uuid = _deviceUuid.value
-            val port = _activeHttpPort.value
-            if (uuid.isBlank()) return@withLock
-
-            val prevSsdp = ssdpServer
-            ssdpServer = null
-            runCatching { prevSsdp?.stop() }
-            val newSsdp = SsdpServer(
-                deviceUuid = uuid,
-                localIp = netInfo.ipv4Address,
-                httpPort = port,
-                networkInterface = netInfo.networkInterface,
-                onLog = ::appendLog
-            )
-            runCatching {
-                newSsdp.start()
-                ssdpServer = newSsdp
-                appendLog("Red", "Cambio de IP detectado: $previousIp → ${netInfo.ipv4Address}, SSDP actualizado")
-            }.onFailure { err ->
-                ssdpServer = null
-                appendLog("Error", "No se pudo reiniciar SSDP tras cambio de red: ${err.message}")
+        if (_serverStatus.value != ServerStatus.ACTIVE) {
+            if (netInfo.ipv4Address != "0.0.0.0") {
+                lastValidIp = netInfo.ipv4Address
             }
+            return
+        }
+        if (netInfo.ipv4Address == "0.0.0.0") return
+
+        val ipChanged = netInfo.ipv4Address != previousIp
+        val interfaceChanged = currentInterfaceName != activeSsdpInterfaceName
+        val ssdpMissing = ssdpServer == null
+        if (!forceRejoin && !needsSsdpRejoin && !ipChanged && !interfaceChanged && !ssdpMissing) {
+            lastValidIp = netInfo.ipv4Address
+            return
+        }
+
+        val uuid = _deviceUuid.value
+        val port = _activeHttpPort.value
+        if (uuid.isBlank()) return
+
+        val prevSsdp = ssdpServer
+        ssdpServer = null
+        runCatching { prevSsdp?.stop() }
+        val newSsdp = SsdpServer(
+            deviceUuid = uuid,
+            localIp = netInfo.ipv4Address,
+            httpPort = port,
+            networkInterface = netInfo.networkInterface,
+            onLog = ::appendLog,
+            bootId = activeBootId
+        )
+        runCatching {
+            newSsdp.start()
+            ssdpServer = newSsdp
+            activeSsdpInterfaceName = currentInterfaceName
+            lastValidIp = netInfo.ipv4Address
+            needsSsdpRejoin = false
+            if (ipChanged && previousIp != "0.0.0.0") {
+                appendLog("Red", "Cambio de IP detectado: $previousIp → ${netInfo.ipv4Address}, SSDP actualizado")
+            } else {
+                appendLog("Red", "Red actualizada (${netInfo.ipv4Address}), SSDP reanunciado")
+            }
+        }.onFailure { err ->
+            ssdpServer = null
+            activeSsdpInterfaceName = null
+            needsSsdpRejoin = true
+            appendLog("Error", "No se pudo reiniciar SSDP tras cambio de red: ${err.message}")
         }
     }
 
     private fun registerNetworkCallback() {
         unregisterNetworkCallback()
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                scope.launch { syncNetworkStateAndReannounce() }
-            }
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm != null) {
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    scope.launch { syncNetworkStateAndReannounce() }
+                }
 
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                scope.launch { syncNetworkStateAndReannounce() }
-            }
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    scope.launch { syncNetworkStateAndReannounce() }
+                }
 
-            override fun onLost(network: Network) {
-                scope.launch {
-                    lifecycleMutex.withLock {
-                        _localIp.value = NetworkAddressProvider.resolveLocalNetwork().ipv4Address
+                override fun onLost(network: Network) {
+                    scope.launch {
+                        lifecycleMutex.withLock {
+                            if (_serverStatus.value != ServerStatus.ACTIVE) return@withLock
+                            val netInfo = NetworkAddressProvider.resolveLocalNetwork()
+                            _localIp.value = netInfo.ipv4Address
+                            val currentInterfaceName = netInfo.networkInterface?.name
+                            if (netInfo.ipv4Address == "0.0.0.0") {
+                                needsSsdpRejoin = true
+                                val staleSsdp = ssdpServer
+                                ssdpServer = null
+                                activeSsdpInterfaceName = null
+                                if (staleSsdp != null) {
+                                    runCatching { staleSsdp.stop() }
+                                    appendLog("Red", "Interfaz perdida; SSDP detenido hasta recuperar conexión")
+                                }
+                            } else if (activeSsdpInterfaceName == null ||
+                                currentInterfaceName != activeSsdpInterfaceName ||
+                                ssdpServer == null
+                            ) {
+                                // Fail over immediately to the surviving IPv4 interface (e.g. Ethernet -> Wi-Fi)
+                                syncNetworkStateLocked(forceRejoin = true)
+                            }
+                        }
                     }
                 }
             }
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .build()
+            runCatching {
+                cm.registerNetworkCallback(request, callback)
+                networkCallback = callback
+            }
         }
-        val request = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
-            .build()
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                scope.launch { syncNetworkStateAndReannounce() }
+            }
+        }
         runCatching {
-            cm.registerNetworkCallback(request, callback)
-            networkCallback = callback
+            ContextCompat.registerReceiver(
+                appContext,
+                receiver,
+                IntentFilter(ACTION_WIFI_AP_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            apStateReceiver = receiver
         }
     }
 
     private fun unregisterNetworkCallback() {
-        val cb = networkCallback ?: return
+        val cb = networkCallback
         networkCallback = null
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        runCatching { cm.unregisterNetworkCallback(cb) }
+        if (cb != null) {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                runCatching { cm.unregisterNetworkCallback(cb) }
+            }
+        }
+        val receiver = apStateReceiver
+        apStateReceiver = null
+        if (receiver != null) {
+            runCatching { appContext.unregisterReceiver(receiver) }
+        }
     }
 
     fun clearLogs() {
@@ -400,11 +509,13 @@ class DlnaServerCoordinator private constructor(context: Context) {
 
     private fun appendLog(protocol: String, message: String) {
         val time = checkNotNull(LOG_TIME_FORMAT.get()) { "Log time formatter unavailable" }.format(Date())
+        val safeMessage = sanitizeLogText(message, MAX_LOG_MESSAGE_LENGTH)
+        val safeProtocol = sanitizeLogText(protocol, MAX_LOG_PROTOCOL_LENGTH)
         val entry = DlnaLogEntry(
             id = logIdCounter.getAndIncrement(),
             timestamp = time,
-            protocol = protocol,
-            message = message
+            protocol = safeProtocol,
+            message = safeMessage
         )
         _logs.update { current ->
             val next = ArrayList<DlnaLogEntry>(minOf(current.size + 1, MAX_LOGS))
@@ -417,8 +528,27 @@ class DlnaServerCoordinator private constructor(context: Context) {
         }
     }
 
+    private fun sanitizeLogText(raw: String, maxLength: Int): String {
+        val sb = StringBuilder(minOf(raw.length, maxLength))
+        for (ch in raw) {
+            if (sb.length >= maxLength) {
+                sb.append('…')
+                break
+            }
+            if (ch >= ' ' && ch != '\u007F') {
+                sb.append(ch)
+            } else {
+                sb.append(' ')
+            }
+        }
+        return sb.toString().trim()
+    }
+
     companion object {
         private const val MAX_LOGS = 60
+        private const val MAX_LOG_MESSAGE_LENGTH = 240
+        private const val MAX_LOG_PROTOCOL_LENGTH = 16
+        private const val ACTION_WIFI_AP_STATE_CHANGED = "android.net.wifi.WIFI_AP_STATE_CHANGED"
         private const val SCAN_WARNING_MESSAGE = "No se pudo leer la biblioteca de audio. Revisa el permiso de audio y vuelve a escanear."
 
         private val LOG_TIME_FORMAT = object : ThreadLocal<SimpleDateFormat>() {

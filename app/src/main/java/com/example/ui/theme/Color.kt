@@ -24,6 +24,7 @@ val StudioTextPrimary = Color(0xFFF3F4F6)
 val StudioTextSecondary = Color(0xFF9CA3AF)
 val StudioOutline = Color(0xFF2B3447)
 val StudioError = Color(0xFFEF4444)
+val OnStudioErrorDark = Color(0xFF1A0000)
 
 // Light Theme Counterparts
 val LightAlabasterBg = Color(0xFFF7F6F2)
@@ -41,3 +42,4 @@ val LightOnEmeraldContainer = Color(0xFF064E3B)
 val LightTextPrimary = Color(0xFF111827)
 val LightTextSecondary = Color(0xFF4B5563)
 val LightOutline = Color(0xFFD6D3C9)
+val LightStudioError = Color(0xFFDC2626)

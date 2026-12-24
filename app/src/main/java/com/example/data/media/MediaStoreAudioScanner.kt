@@ -38,7 +38,11 @@ class MediaStoreAudioScanner(private val context: Context) {
             }
         }.toTypedArray()
 
-        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            "${MediaStore.Audio.Media.IS_MUSIC} != 0 AND ${MediaStore.Audio.Media.IS_PENDING} = 0"
+        } else {
+            "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        }
         val sortOrder = "${MediaStore.Audio.Media.TITLE} ASC"
 
         try {
@@ -66,6 +70,11 @@ class MediaStoreAudioScanner(private val context: Context) {
                 } else {
                     -1
                 }
+                val legacyGenreByAudioId = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    loadLegacyGenresByAudioId()
+                } else {
+                    emptyMap()
+                }
 
                 while (it.moveToNext()) {
                     currentCoroutineContext().ensureActive()
@@ -74,17 +83,11 @@ class MediaStoreAudioScanner(private val context: Context) {
                     val title = it.getString(titleCol)?.takeIf { s -> s.isNotBlank() }
                         ?: displayName.substringBeforeLast('.').ifBlank { "Pista $id" }
                     val rawArtist = it.getString(artistCol).orEmpty()
-                    val artist = if (rawArtist.isBlank() || rawArtist == "<unknown>") {
-                        "Artista desconocido"
-                    } else {
-                        rawArtist
-                    }
+                    val hasArtist = rawArtist.isNotBlank() && rawArtist != "<unknown>"
+                    val artist = if (hasArtist) rawArtist else "Artista desconocido"
                     val rawAlbum = it.getString(albumCol).orEmpty()
-                    val album = if (rawAlbum.isBlank() || rawAlbum == "<unknown>") {
-                        "Álbum desconocido"
-                    } else {
-                        rawAlbum
-                    }
+                    val hasAlbum = rawAlbum.isNotBlank() && rawAlbum != "<unknown>"
+                    val album = if (hasAlbum) rawAlbum else "Álbum desconocido"
                     val albumId = it.getLong(albumIdCol)
                     val durationMs = it.getLong(durationCol).coerceAtLeast(0L)
                     val sizeBytes = it.getLong(sizeCol).coerceAtLeast(0L)
@@ -96,11 +99,13 @@ class MediaStoreAudioScanner(private val context: Context) {
                     val rawTrackNum = it.getInt(trackCol)
                     val discNumber = if (rawTrackNum >= 1000) rawTrackNum / 1000 else 0
                     val trackNum = if (rawTrackNum >= 1000) rawTrackNum % 1000 else rawTrackNum
-                    val genre = if (genreCol >= 0) {
-                        it.getString(genreCol)?.takeIf { s -> s.isNotBlank() } ?: "Música"
+                    val rawGenre = if (genreCol >= 0) {
+                        it.getString(genreCol)?.takeIf { s -> s.isNotBlank() }
                     } else {
-                        "Música"
+                        legacyGenreByAudioId[id]
                     }
+                    val hasGenre = !rawGenre.isNullOrBlank()
+                    val genre = rawGenre ?: "Música"
 
                     val itemUri = ContentUris.withAppendedId(contentUri, id).toString()
                     tracks.add(
@@ -117,7 +122,10 @@ class MediaStoreAudioScanner(private val context: Context) {
                             fileExtension = ext,
                             trackNumber = trackNum.coerceAtLeast(0),
                             contentUriString = itemUri,
-                            discNumber = discNumber.coerceAtLeast(0)
+                            discNumber = discNumber.coerceAtLeast(0),
+                            hasArtistMetadata = hasArtist,
+                            hasAlbumMetadata = hasAlbum,
+                            hasGenreMetadata = hasGenre
                         )
                     )
                 }
@@ -131,7 +139,58 @@ class MediaStoreAudioScanner(private val context: Context) {
         MusicLibrary(tracks)
     }
 
-    private fun normalizeAudioMime(rawMime: String?, displayName: String): String {
+    @Suppress("DEPRECATION")
+    private suspend fun loadLegacyGenresByAudioId(): Map<Long, String> {
+        val result = HashMap<Long, String>()
+        val genresUri = MediaStore.Audio.Genres.EXTERNAL_CONTENT_URI
+        try {
+            val genreCursor = context.contentResolver.query(
+                genresUri,
+                arrayOf(MediaStore.Audio.Genres._ID, MediaStore.Audio.Genres.NAME),
+                null,
+                null,
+                null
+            ) ?: return emptyMap()
+
+            genreCursor.use { gc ->
+                val idCol = gc.getColumnIndex(MediaStore.Audio.Genres._ID)
+                val nameCol = gc.getColumnIndex(MediaStore.Audio.Genres.NAME)
+                if (idCol < 0 || nameCol < 0) return emptyMap()
+
+                while (gc.moveToNext()) {
+                    currentCoroutineContext().ensureActive()
+                    val genreId = gc.getLong(idCol)
+                    val genreName = gc.getString(nameCol)?.trim().orEmpty()
+                    if (genreName.isEmpty()) continue
+                    val membersUri = MediaStore.Audio.Genres.Members.getContentUri("external", genreId)
+                    runCatching {
+                        context.contentResolver.query(
+                            membersUri,
+                            arrayOf(MediaStore.Audio.Genres.Members.AUDIO_ID),
+                            null,
+                            null,
+                            null
+                        )?.use { mc ->
+                            val audioIdCol = mc.getColumnIndex(MediaStore.Audio.Genres.Members.AUDIO_ID)
+                            if (audioIdCol >= 0) {
+                                while (mc.moveToNext()) {
+                                    val audioId = mc.getLong(audioIdCol)
+                                    result.putIfAbsent(audioId, genreName)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            return emptyMap()
+        }
+        return result
+    }
+
+    internal fun normalizeAudioMime(rawMime: String?, displayName: String): String {
         val ext = if (displayName.contains('.')) {
             displayName.substringAfterLast('.').lowercase(Locale.ROOT)
         } else {
@@ -141,22 +200,28 @@ class MediaStoreAudioScanner(private val context: Context) {
             return "audio/mp4"
         }
         if (!rawMime.isNullOrBlank()) {
-            val lowerRaw = rawMime.lowercase(Locale.ROOT)
-            if (lowerRaw.startsWith("audio/")) {
-                return when (lowerRaw) {
-                    "audio/x-wav" -> "audio/wav"
-                    "audio/x-flac" -> "audio/flac"
-                    "audio/mp3" -> "audio/mpeg"
-                    "audio/m4a", "audio/x-m4a", "audio/mp4a-latm" -> "audio/mp4"
-                    else -> lowerRaw
+            val sanitizedRaw = rawMime.substringBefore(';').trim().lowercase(Locale.ROOT)
+            if (SAFE_MIME_REGEX.matches(sanitizedRaw)) {
+                if (sanitizedRaw.startsWith("audio/")) {
+                    return when (sanitizedRaw) {
+                        "audio/x-wav" -> "audio/wav"
+                        "audio/x-flac" -> "audio/flac"
+                        "audio/mp3" -> "audio/mpeg"
+                        "audio/m4a", "audio/x-m4a", "audio/mp4a-latm" -> "audio/mp4"
+                        else -> sanitizedRaw
+                    }
+                }
+                when (sanitizedRaw) {
+                    "application/ogg" -> return "audio/ogg"
+                    "video/mp4" -> return "audio/mp4"
                 }
             }
-            when (lowerRaw) {
-                "application/ogg" -> return "audio/ogg"
-                "video/mp4" -> return "audio/mp4"
-            }
         }
-        val mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.lowercase(Locale.ROOT)
+        val mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?.substringBefore(';')
+            ?.trim()
+            ?.lowercase(Locale.ROOT)
+            ?.takeIf { SAFE_MIME_REGEX.matches(it) }
         return when {
             mapped == "audio/m4a" || mapped == "audio/x-m4a" || mapped == "audio/mp4a-latm" || mapped == "video/mp4" -> "audio/mp4"
             mapped == "application/ogg" -> "audio/ogg"
@@ -173,10 +238,10 @@ class MediaStoreAudioScanner(private val context: Context) {
         }
     }
 
-    private fun resolveExtension(mimeType: String, displayName: String): String {
+    internal fun resolveExtension(mimeType: String, displayName: String): String {
         if (displayName.contains('.')) {
             val fromName = displayName.substringAfterLast('.').lowercase(Locale.ROOT)
-            if (fromName.isNotBlank() && fromName.length <= 5) return fromName
+            if (isAlphanumericExtension(fromName)) return fromName
         }
         return when (mimeType) {
             "audio/mpeg" -> "mp3"
@@ -185,7 +250,20 @@ class MediaStoreAudioScanner(private val context: Context) {
             "audio/ogg" -> "ogg"
             "audio/wav" -> "wav"
             "audio/aac" -> "aac"
-            else -> "mp3"
+            else -> ""
+        }
+    }
+
+    companion object {
+        private val SAFE_MIME_REGEX = Regex("^[a-z0-9!#\$&^_.+-]+/[a-z0-9!#\$&^_.+-]+$")
+
+        internal fun isAlphanumericExtension(ext: String): Boolean {
+            if (ext.isEmpty() || ext.length > 8) return false
+            for (ch in ext) {
+                val ok = (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9')
+                if (!ok) return false
+            }
+            return true
         }
     }
 }

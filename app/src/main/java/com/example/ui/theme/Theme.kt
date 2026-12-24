@@ -30,7 +30,7 @@ private val SonoraDarkColorScheme = darkColorScheme(
     surfaceContainerHighest = ObsidianSurfaceHighest,
     outline = StudioOutline,
     error = StudioError,
-    onError = Color.White
+    onError = OnStudioErrorDark
 )
 
 private val SonoraLightColorScheme = lightColorScheme(
@@ -53,7 +53,7 @@ private val SonoraLightColorScheme = lightColorScheme(
     surfaceVariant = LightSurfaceVariant,
     onSurfaceVariant = LightTextSecondary,
     outline = LightOutline,
-    error = StudioError,
+    error = LightStudioError,
     onError = Color.White
 )
 

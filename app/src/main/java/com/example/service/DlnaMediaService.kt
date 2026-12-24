@@ -19,19 +19,24 @@ import com.example.data.model.ServerStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class DlnaMediaService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var lifecycleJob: Job? = null
     private var notificationObserverJob: Job? = null
+    private var wifiLockObserverJob: Job? = null
+    private var statusObserverJob: Job? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -53,8 +58,22 @@ class DlnaMediaService : Service() {
         }
 
         isStoppingExplicitly = false
+        notificationObserverJob?.cancel()
+        wifiLockObserverJob?.cancel()
+        statusObserverJob?.cancel()
         val coordinator = DlnaServerCoordinator.getInstance(applicationContext)
-        startForegroundCompat(buildNotification("Iniciando servidor DLNA…"))
+        val initialText = if (coordinator.serverStatus.value == ServerStatus.ACTIVE) {
+            formatNotificationText(
+                ip = coordinator.localIp.value,
+                port = coordinator.activeHttpPort.value,
+                trackCount = coordinator.musicLibrary.value.tracks.size,
+                streams = coordinator.activeStreams.value
+            )
+        } else {
+            "Iniciando servidor DLNA…"
+        }
+        val initialTitle = coordinator.serverName.value.ifBlank { getString(R.string.notification_title) }
+        startForegroundCompat(buildNotification(initialText, initialTitle))
         acquireNetworkLocks()
 
         lifecycleJob?.cancel()
@@ -79,6 +98,35 @@ class DlnaMediaService : Service() {
 
     private fun observeAndRefreshNotification(coordinator: DlnaServerCoordinator) {
         notificationObserverJob?.cancel()
+        wifiLockObserverJob?.cancel()
+        statusObserverJob?.cancel()
+
+        wifiLockObserverJob = serviceScope.launch {
+            coordinator.activeStreams
+                .map { it > 0 }
+                .distinctUntilChanged()
+                .collect { streaming ->
+                    if (streaming) acquireWifiLock() else releaseWifiLock()
+                }
+        }
+
+        statusObserverJob = serviceScope.launch {
+            coordinator.serverStatus
+                .collect { status ->
+                    if (!isStoppingExplicitly && (status == ServerStatus.INACTIVE || status == ServerStatus.ERROR)) {
+                        isStoppingExplicitly = true
+                        activeGeneration = null
+                        lifecycleJob?.cancel()
+                        notificationObserverJob?.cancel()
+                        wifiLockObserverJob?.cancel()
+                        releaseNetworkLocks()
+                        stopForegroundCompat()
+                        stopSelf()
+                        statusObserverJob?.cancel()
+                    }
+                }
+        }
+
         val manager = getSystemService(NotificationManager::class.java) ?: return
         notificationObserverJob = serviceScope.launch {
             var lastPosted: Pair<String, String>? = null
@@ -89,14 +137,8 @@ class DlnaMediaService : Service() {
                 coordinator.musicLibrary,
                 coordinator.activeStreams
             ) { name, ip, port, library, streams ->
-                if (streams > 0) acquireWifiLock() else releaseWifiLock()
                 val title = name.ifBlank { getString(R.string.notification_title) }
-                val base = "http://$ip:$port • ${library.tracks.size} canciones"
-                val text = when (streams) {
-                    0 -> base
-                    1 -> "$base • 1 stream"
-                    else -> "$base • $streams streams"
-                }
+                val text = formatNotificationText(ip, port, library.tracks.size, streams)
                 title to text
             }
                 .distinctUntilChanged()
@@ -113,14 +155,31 @@ class DlnaMediaService : Service() {
         }
     }
 
+    private fun formatNotificationText(ip: String, port: Int, trackCount: Int, streams: Int): String {
+        val base = if (ip == "0.0.0.0") {
+            "Esperando Wi-Fi • Puerto $port • $trackCount canciones"
+        } else {
+            "http://$ip:$port • $trackCount canciones"
+        }
+        return when (streams) {
+            0 -> base
+            1 -> "$base • 1 stream"
+            else -> "$base • $streams streams"
+        }
+    }
+
     private fun stopServerAndService() {
         isStoppingExplicitly = true
         activeGeneration = null
         lifecycleJob?.cancel()
         notificationObserverJob?.cancel()
+        wifiLockObserverJob?.cancel()
+        statusObserverJob?.cancel()
         val coordinator = DlnaServerCoordinator.getInstance(applicationContext)
         lifecycleJob = serviceScope.launch {
-            coordinator.stopServer()
+            withContext(NonCancellable) {
+                coordinator.stopServer()
+            }
             releaseNetworkLocks()
             stopForegroundCompat()
             stopSelf()
@@ -129,10 +188,15 @@ class DlnaMediaService : Service() {
 
     override fun onDestroy() {
         val genToStop = activeGeneration
-        val skipStop = isStoppingExplicitly || genToStop == null
+        val explicitStopInFlight = isStoppingExplicitly
+        val skipStop = explicitStopInFlight || genToStop == null
         activeGeneration = null
         notificationObserverJob?.cancel()
-        lifecycleJob?.cancel()
+        wifiLockObserverJob?.cancel()
+        statusObserverJob?.cancel()
+        if (!explicitStopInFlight) {
+            lifecycleJob?.cancel()
+        }
         releaseNetworkLocks()
         // Guarantee sockets are released if Android kills the service directly, without racing a new restart
         if (!skipStop) {

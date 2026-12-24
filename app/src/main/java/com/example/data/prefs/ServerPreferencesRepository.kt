@@ -32,6 +32,7 @@ class ServerPreferencesRepository(private val context: Context) {
     private val keyServerName = stringPreferencesKey("server_name")
     private val keyHttpPort = intPreferencesKey("http_port")
     private val keyDeviceUuid = stringPreferencesKey("device_uuid")
+    private val keyBootId = intPreferencesKey("boot_id")
 
     val configFlow: Flow<ServerConfig> = context.serverPrefsDataStore.data.map { prefs ->
         ServerConfig(
@@ -61,6 +62,24 @@ class ServerPreferencesRepository(private val context: Context) {
             httpPort = (updated[keyHttpPort] ?: ServerConfig.DEFAULT_HTTP_PORT).coerceIn(1024, 65535),
             deviceUuid = updated[keyDeviceUuid].orEmpty()
         )
+    }
+
+    suspend fun allocateNextBootId(): Int {
+        var assigned = 1
+        val nowSeconds = (System.currentTimeMillis() / 1000L).and(0x7FFFFFFF).toInt().coerceAtLeast(1)
+        context.serverPrefsDataStore.edit { prefs ->
+            val stored = (prefs[keyBootId] ?: 0).coerceAtLeast(0)
+            val nextFromStored = if (stored >= 0x7FFFFFFF) 1 else stored + 1
+            assigned = if (stored == 0) {
+                nowSeconds
+            } else if (nowSeconds > stored && nowSeconds < 0x7FFFFFFF) {
+                nowSeconds
+            } else {
+                nextFromStored
+            }
+            prefs[keyBootId] = assigned
+        }
+        return assigned
     }
 
     suspend fun updateServerName(name: String) {

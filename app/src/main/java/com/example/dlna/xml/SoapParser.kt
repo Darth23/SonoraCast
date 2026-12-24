@@ -2,6 +2,7 @@ package com.example.dlna.xml
 
 import org.w3c.dom.Element
 import org.w3c.dom.Node
+import org.xml.sax.EntityResolver
 import org.xml.sax.InputSource
 import org.xml.sax.SAXException
 import java.io.StringReader
@@ -20,13 +21,20 @@ object SoapParser {
         override fun initialValue(): DocumentBuilder {
             val factory = DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = true
+                isExpandEntityReferences = false
                 runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
                 runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
                 runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
                 runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
             }
-            return factory.newDocumentBuilder()
+            return factory.newDocumentBuilder().apply {
+                setEntityResolver(EMPTY_ENTITY_RESOLVER)
+            }
         }
+    }
+
+    private val EMPTY_ENTITY_RESOLVER = EntityResolver { _, _ ->
+        InputSource(StringReader(""))
     }
 
     fun parse(soapActionHeader: String?, bodyXml: String): SoapRequest {
@@ -43,14 +51,19 @@ object SoapParser {
             validateMaxXmlDepth(bodyXml, MAX_XML_DEPTH)
             val builder = checkNotNull(documentBuilderLocal.get()) { "DocumentBuilder unavailable" }
             builder.reset()
+            builder.setEntityResolver(EMPTY_ENTITY_RESOLVER)
             val document = builder.parse(InputSource(StringReader(bodyXml)))
             val root = document.documentElement
 
             val bodyElement = findFirstChildByLocalName(root, "Body")
             val actionElement = bodyElement?.let { firstElementChild(it) }
             if (actionElement != null) {
+                val bodyAction = (actionElement.localName ?: actionElement.tagName.substringAfter(':')).trim()
+                if (headerAction != null && bodyAction.isNotEmpty() && headerAction != bodyAction) {
+                    throw SAXException("SOAPACTION '$headerAction' does not match body action '$bodyAction'")
+                }
                 if (parsedAction.isBlank()) {
-                    parsedAction = actionElement.localName ?: actionElement.tagName.substringAfter(':')
+                    parsedAction = bodyAction
                 }
                 var child = actionElement.firstChild
                 while (child != null) {

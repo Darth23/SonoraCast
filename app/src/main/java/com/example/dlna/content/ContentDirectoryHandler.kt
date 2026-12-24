@@ -26,7 +26,7 @@ class ContentDirectoryHandler(
                 SoapParser.wrapResponse(
                     UpnpDescriptors.SERVICE_TYPE_CONTENT_DIRECTORY,
                     "GetSearchCapabilities",
-                    "<SearchCaps>dc:title,upnp:artist,upnp:album,upnp:genre</SearchCaps>"
+                    "<SearchCaps>dc:title,upnp:artist,dc:creator,upnp:album,upnp:genre,upnp:class</SearchCaps>"
                 )
             )
             "GetSortCapabilities" -> SoapResult(
@@ -34,7 +34,7 @@ class ContentDirectoryHandler(
                 SoapParser.wrapResponse(
                     UpnpDescriptors.SERVICE_TYPE_CONTENT_DIRECTORY,
                     "GetSortCapabilities",
-                    "<SortCaps>dc:title,upnp:artist,upnp:album</SortCaps>"
+                    "<SortCaps></SortCaps>"
                 )
             )
             "GetSystemUpdateID" -> SoapResult(
@@ -55,11 +55,10 @@ class ContentDirectoryHandler(
     private fun handleBrowse(args: Map<String, String>, baseUrl: String): SoapResult {
         val objectId = args["ObjectID"] ?: MusicLibrary.ID_ROOT
         val browseFlag = args["BrowseFlag"] ?: "BrowseDirectChildren"
-        val startingIndex = args["StartingIndex"]?.toIntOrNull() ?: 0
-        val requestedCount = args["RequestedCount"]?.toIntOrNull() ?: 0
-        if (startingIndex < 0 || requestedCount < 0) {
-            return SoapResult(false, SoapParser.buildFault(402, "Invalid StartingIndex or RequestedCount"))
-        }
+        val startingIndex = parseNonNegativeIntArg(args["StartingIndex"])
+            ?: return SoapResult(false, SoapParser.buildFault(402, "Invalid StartingIndex"))
+        val requestedCount = parseNonNegativeIntArg(args["RequestedCount"])
+            ?: return SoapResult(false, SoapParser.buildFault(402, "Invalid RequestedCount"))
 
         val library = libraryProvider()
         val page = when (browseFlag) {
@@ -72,7 +71,8 @@ class ContentDirectoryHandler(
                 if (!library.hasContainer(objectId)) {
                     return SoapResult(false, SoapParser.buildFault(701, "No such container: $objectId"))
                 }
-                library.getChildren(objectId, startingIndex, requestedCount)
+                val effectiveCount = effectiveRequestedCount(requestedCount)
+                library.getChildren(objectId, startingIndex, effectiveCount)
             }
             else -> return SoapResult(false, SoapParser.buildFault(402, "Invalid BrowseFlag: $browseFlag"))
         }
@@ -106,17 +106,18 @@ class ContentDirectoryHandler(
     private fun handleSearch(args: Map<String, String>, baseUrl: String): SoapResult {
         val containerId = args["ContainerID"] ?: MusicLibrary.ID_ROOT
         val searchCriteria = args["SearchCriteria"] ?: "*"
-        val startingIndex = args["StartingIndex"]?.toIntOrNull() ?: 0
-        val requestedCount = args["RequestedCount"]?.toIntOrNull() ?: 0
-        if (startingIndex < 0 || requestedCount < 0) {
-            return SoapResult(false, SoapParser.buildFault(402, "Invalid StartingIndex or RequestedCount"))
-        }
+        val startingIndex = parseNonNegativeIntArg(args["StartingIndex"])
+            ?: return SoapResult(false, SoapParser.buildFault(402, "Invalid StartingIndex"))
+        val requestedCount = parseNonNegativeIntArg(args["RequestedCount"])
+            ?: return SoapResult(false, SoapParser.buildFault(402, "Invalid RequestedCount"))
 
         val library = libraryProvider()
         if (!library.hasContainer(containerId)) {
             return SoapResult(false, SoapParser.buildFault(710, "No such container: $containerId"))
         }
-        val page = library.search(containerId, searchCriteria, startingIndex, requestedCount)
+        val effectiveCount = effectiveRequestedCount(requestedCount)
+        val page = library.searchOrNull(containerId, searchCriteria, startingIndex, effectiveCount)
+            ?: return SoapResult(false, SoapParser.buildFault(708, "Unsupported or invalid search criteria"))
         val didl = DidlLiteBuilder.buildDidlLite(page.nodes, baseUrl)
         val escapedDidl = XmlEscaper.escape(didl)
         val updateId = systemUpdateIdProvider()
@@ -143,5 +144,22 @@ class ContentDirectoryHandler(
                 responseBody
             )
         )
+    }
+
+    private fun effectiveRequestedCount(requestedCount: Int): Int {
+        return if (requestedCount == 0 || requestedCount > MAX_PAGE_SIZE) MAX_PAGE_SIZE else requestedCount
+    }
+
+    private fun parseNonNegativeIntArg(raw: String?): Int? {
+        if (raw.isNullOrBlank()) return 0
+        val trimmed = raw.trim()
+        for (ch in trimmed) {
+            if (ch !in '0'..'9') return null
+        }
+        return trimmed.toIntOrNull()
+    }
+
+    companion object {
+        internal const val MAX_PAGE_SIZE = 500
     }
 }

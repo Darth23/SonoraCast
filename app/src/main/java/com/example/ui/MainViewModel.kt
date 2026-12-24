@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -55,9 +56,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             coordinator.musicLibrary.collect { library ->
                 val current = browseStackFlow.value
-                val pruned = current.dropLastWhile { (id, _) ->
-                    id != MusicLibrary.ID_ROOT && !library.hasContainer(id)
-                }.ifEmpty { listOf(MusicLibrary.ID_ROOT to "Biblioteca UPnP") }
+                val pruned = pruneBrowseStack(current, library)
                 if (pruned != current) {
                     browseStackFlow.value = pruned
                 }
@@ -65,69 +64,100 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun pruneBrowseStack(
+        stack: List<Pair<String, String>>,
+        library: MusicLibrary
+    ): List<Pair<String, String>> {
+        return stack.dropLastWhile { (id, _) ->
+            id != MusicLibrary.ID_ROOT && !library.hasContainer(id)
+        }.ifEmpty { listOf(MusicLibrary.ID_ROOT to "Biblioteca UPnP") }
+    }
+
     private data class ServerInfoSnapshot(
         val status: ServerStatus,
         val ip: String,
         val port: Int,
-        val name: String,
-        val uuid: String
+        val name: String
     )
 
-    private data class LibraryRuntimeSnapshot(
-        val library: MusicLibrary,
+    private data class BrowseSnapshot(
+        val trackCount: Int,
+        val artistCount: Int,
+        val albumCount: Int,
+        val genreCount: Int,
+        val currentBrowseContainerId: String,
+        val currentBrowseTitle: String,
+        val browseNodes: List<MediaNode>,
+        val browseStack: List<Pair<String, String>>
+    )
+
+    private data class RuntimeMetaSnapshot(
         val scanning: Boolean,
         val streams: Int,
-        val error: String?,
-        val stack: List<Pair<String, String>>
+        val error: String?
     )
 
     private val serverInfoFlow = combine(
         coordinator.serverStatus,
         coordinator.localIp,
         coordinator.httpPort,
-        coordinator.serverName,
-        coordinator.deviceUuid
-    ) { status, ip, port, name, uuid ->
-        ServerInfoSnapshot(status, ip, port, name, uuid)
+        coordinator.activeHttpPort,
+        coordinator.serverName
+    ) { status, ip, configuredPort, activePort, name ->
+        val displayPort = if (status == ServerStatus.ACTIVE) activePort else configuredPort
+        ServerInfoSnapshot(status, ip, displayPort, name)
     }
 
-    private val libraryRuntimeFlow = combine(
+    private val browseFlow = combine(
         coordinator.musicLibrary,
+        browseStackFlow
+    ) { library, stack ->
+        val validStack = pruneBrowseStack(stack, library)
+        val currentEntry = validStack.last()
+        val page = library.getChildren(currentEntry.first, 0, 0)
+        BrowseSnapshot(
+            trackCount = library.tracks.size,
+            artistCount = library.artistCount,
+            albumCount = library.albumCount,
+            genreCount = library.genreCount,
+            currentBrowseContainerId = currentEntry.first,
+            currentBrowseTitle = currentEntry.second,
+            browseNodes = page.nodes,
+            browseStack = validStack
+        )
+    }.distinctUntilChanged()
+
+    private val runtimeMetaFlow = combine(
         coordinator.isScanning,
         coordinator.activeStreams,
-        coordinator.errorMessage,
-        browseStackFlow
-    ) { library, scanning, streams, error, stack ->
-        LibraryRuntimeSnapshot(library, scanning, streams, error, stack)
-    }
+        coordinator.errorMessage
+    ) { scanning, streams, error ->
+        RuntimeMetaSnapshot(scanning, streams, error)
+    }.distinctUntilChanged()
 
     val uiState: StateFlow<SonoraCastUiState> = combine(
         serverInfoFlow,
-        libraryRuntimeFlow
-    ) { server, runtime ->
-        val validStack = runtime.stack.dropLastWhile { (id, _) ->
-            id != MusicLibrary.ID_ROOT && !runtime.library.hasContainer(id)
-        }.ifEmpty { listOf(MusicLibrary.ID_ROOT to "Biblioteca UPnP") }
-        val currentEntry = validStack.last()
-        val page = runtime.library.getChildren(currentEntry.first, 0, 0)
-
+        coordinator.deviceUuid,
+        browseFlow,
+        runtimeMetaFlow
+    ) { server, uuid, browse, meta ->
         SonoraCastUiState(
             serverStatus = server.status,
             localIp = server.ip,
             httpPort = server.port,
             serverName = server.name,
-            deviceUuid = server.uuid,
-            trackCount = runtime.library.tracks.size,
-            artistCount = runtime.library.artistCount,
-            albumCount = runtime.library.albumCount,
-            genreCount = runtime.library.genreCount,
-            activeStreams = runtime.streams,
-            isScanning = runtime.scanning,
-            errorMessage = runtime.error,
-            currentBrowseContainerId = currentEntry.first,
-            currentBrowseTitle = currentEntry.second,
-            browseNodes = page.nodes,
-            browseStack = validStack
+            deviceUuid = uuid,
+            trackCount = browse.trackCount,
+            artistCount = browse.artistCount,
+            albumCount = browse.albumCount,
+            genreCount = browse.genreCount,
+            activeStreams = meta.streams,
+            isScanning = meta.scanning,
+            errorMessage = meta.error,
+            currentBrowseContainerId = browse.currentBrowseContainerId,
+            currentBrowseTitle = browse.currentBrowseTitle,
+            browseNodes = browse.browseNodes,
+            browseStack = browse.browseStack
         )
     }.stateIn(
         scope = viewModelScope,
@@ -173,6 +203,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveServerName(name: String) {
         viewModelScope.launch {
             coordinator.updateServerName(name)
+        }
+    }
+
+    fun saveHttpPort(port: Int) {
+        viewModelScope.launch {
+            coordinator.updateHttpPort(port)
         }
     }
 

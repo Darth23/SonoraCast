@@ -41,7 +41,7 @@ object DidlLiteBuilder {
             sb.append("<upnp:artist>${XmlEscaper.escape(it)}</upnp:artist>")
         }
         if (container.albumArtAlbumId != null && container.albumArtAlbumId > 0L) {
-            sb.append("""<upnp:albumArtURI dlna:profileID="JPEG_TN">$safeBaseUrl/art/${container.albumArtAlbumId}</upnp:albumArtURI>""")
+            sb.append("""<upnp:albumArtURI dlna:profileID="JPEG_SM">$safeBaseUrl/art/${container.albumArtAlbumId}</upnp:albumArtURI>""")
         }
         sb.append("</container>")
     }
@@ -60,7 +60,8 @@ object DidlLiteBuilder {
         val genre = XmlEscaper.escape(track.genre)
         val duration = formatDuration(track.durationMs)
         val protocolInfo = buildProtocolInfo(track.mimeType, hasKnownLength = track.sizeBytes > 0L)
-        val mediaUrl = "$safeBaseUrl/media/${track.id}.${XmlEscaper.escape(track.fileExtension)}"
+        val extSuffix = track.fileExtension.takeIf { it.isNotBlank() }?.let { ".${XmlEscaper.escape(it)}" }.orEmpty()
+        val mediaUrl = "$safeBaseUrl/media/${track.id}$extSuffix"
 
         sb.append("""<item id="$id" parentID="$parentId" restricted="1">""")
         sb.append("<dc:title>$title</dc:title>")
@@ -73,7 +74,7 @@ object DidlLiteBuilder {
             sb.append("<upnp:originalTrackNumber>${track.trackNumber}</upnp:originalTrackNumber>")
         }
         if (track.albumId > 0L) {
-            sb.append("""<upnp:albumArtURI dlna:profileID="JPEG_TN">$safeBaseUrl/art/${track.albumId}</upnp:albumArtURI>""")
+            sb.append("""<upnp:albumArtURI dlna:profileID="JPEG_SM">$safeBaseUrl/art/${track.albumId}</upnp:albumArtURI>""")
         }
         val sizeAttr = if (track.sizeBytes > 0L) """ size="${track.sizeBytes}"""" else ""
         val durationAttr = if (track.durationMs > 0L) """ duration="$duration"""" else ""
@@ -98,10 +99,14 @@ object DidlLiteBuilder {
     }
 
     fun buildProtocolInfo(mimeType: String, hasKnownLength: Boolean = true): String {
-        val lowerMime = mimeType.lowercase(Locale.ROOT)
-        val normalizedMime = when (lowerMime) {
+        val baseMime = mimeType
+            .substringBefore(';')
+            .trim()
+            .lowercase(Locale.ROOT)
+        val safeMime = baseMime.takeIf { SAFE_MIME_REGEX.matches(it) } ?: "audio/mpeg"
+        val normalizedMime = when (safeMime) {
             "audio/m4a", "audio/x-m4a", "audio/mp4a-latm" -> "audio/mp4"
-            else -> lowerMime
+            else -> safeMime
         }
         val pn = when (normalizedMime) {
             "audio/mpeg" -> "DLNA.ORG_PN=MP3;"
@@ -110,4 +115,6 @@ object DidlLiteBuilder {
         val opFlag = if (hasKnownLength) "01" else "00"
         return "http-get:*:$normalizedMime:${pn}DLNA.ORG_OP=$opFlag;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
     }
+
+    private val SAFE_MIME_REGEX = Regex("^[a-z0-9!#\$&^_.+-]+/[a-z0-9!#\$&^_.+-]+$")
 }
