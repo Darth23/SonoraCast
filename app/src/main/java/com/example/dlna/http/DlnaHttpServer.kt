@@ -27,7 +27,6 @@ import org.xml.sax.SAXException
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
-import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
@@ -586,12 +585,10 @@ class DlnaHttpServer(
             try {
                 descriptor.createInputStream().use { stream ->
                     if (startByte > 0L) {
-                        val seekedViaChannel = (stream as? FileInputStream)?.let { fis ->
-                            runCatching {
-                                fis.channel.position(descriptor.startOffset + startByte)
-                                true
-                            }.getOrDefault(false)
-                        } ?: false
+                        val seekedViaChannel = runCatching {
+                            stream.channel.position(descriptor.startOffset + startByte)
+                            true
+                        }.getOrDefault(false)
                         if (!seekedViaChannel) {
                             skipFully(stream, startByte)
                         }
